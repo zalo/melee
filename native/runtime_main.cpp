@@ -1,3 +1,8 @@
+#ifdef __linux__
+#include <link.h>
+#include <elf.h>
+#endif
+#include <cstring>
 #include <aurora/aurora.h>
 #include <aurora/dvd.h>
 #include <cstdio>
@@ -153,12 +158,47 @@ extern "C" void MeleeNativeRunPhaseRunning(void) {
     static bool done = false;
     if (!done) { done = true; write_marker("running"); }
 }
+// The pipeline cache folder is keyed on the ELF build id (a content hash from the linker) instead of the
+// file's mtime, so reinstalling the same binary (a plain copy, an unzip, a package update with an unchanged
+// binary) keeps the warm cache. Falls back to the mtime when the binary has no build id.
+#ifdef __linux__
+static int build_id_cb(struct dl_phdr_info* info, size_t, void* out) {
+    unsigned long long* id = static_cast<unsigned long long*>(out);
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_NOTE) continue;
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(info->dlpi_addr + ph.p_vaddr);
+        const unsigned char* end = p + ph.p_memsz;
+        while (p + sizeof(ElfW(Nhdr)) <= end) {
+            const ElfW(Nhdr)* n = reinterpret_cast<const ElfW(Nhdr)*>(p);
+            const unsigned char* nm = p + sizeof(ElfW(Nhdr));
+            const unsigned char* desc = nm + ((n->n_namesz + 3) & ~3u);
+            if (desc + n->n_descsz > end) break;
+            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && std::memcmp(nm, "GNU", 4) == 0 && n->n_descsz) {
+                unsigned long long v = 1469598103934665603ull; // FNV-1a over the whole id
+                for (unsigned k = 0; k < n->n_descsz; ++k) v = (v ^ desc[k]) * 1099511628211ull;
+                *id = v;
+                return 1;
+            }
+            p = desc + ((n->n_descsz + 3) & ~3u);
+        }
+    }
+    return 1; // only the main program (first entry) is looked at
+}
+#endif
 static std::string pipelineCachePath(const std::string& root) {
     struct stat exe{};
     if (stat("/proc/self/exe", &exe) != 0) return root;
-    char name[48];
-    std::snprintf(name, sizeof(name), "pipeline-%llx-%llx", static_cast<unsigned long long>(exe.st_size),
-                  static_cast<unsigned long long>(exe.st_mtime));
+    unsigned long long build_id = 0;
+#ifdef __linux__
+    dl_iterate_phdr(build_id_cb, &build_id);
+#endif
+    char name[64];
+    if (build_id)
+        std::snprintf(name, sizeof(name), "pipeline-%llx-b%llx", static_cast<unsigned long long>(exe.st_size), build_id);
+    else
+        std::snprintf(name, sizeof(name), "pipeline-%llx-%llx", static_cast<unsigned long long>(exe.st_size),
+                      static_cast<unsigned long long>(exe.st_mtime));
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(root, ec))
         if (entry.path().filename().string().rfind("pipeline-", 0) == 0 && entry.path().filename() != name)
