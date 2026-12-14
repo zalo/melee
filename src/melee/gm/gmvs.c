@@ -2046,6 +2046,15 @@ void fn_8016E730(StartMeleeData* arg0)
     Camera_80030730(Ground_801C20D0());
     fn_8016E2BC();
     Stage_80225298();
+#ifdef MELEE_NATIVE
+    {
+        /* Build this stage's noted shader pipelines behind the loading screen
+           (stage_prewarm.cpp; AURORA_STAGE_PREWARM, does nothing when it is
+           unset), and start the fight's catch-up hold. */
+        extern void MeleeNativeStagePrewarm(int stkind);
+        MeleeNativeStagePrewarm(arg0->rules.stkind);
+    }
+#endif
     Ground_EnableMatchCamera();
     Camera_8002F3AC();
     fn_801A1134();

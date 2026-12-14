@@ -12,6 +12,7 @@ static int ready_scene=-1;
 extern "C" void MeleeNativeRenderCheckScene(int);
 extern "C" void MeleeNativeMatrixScene(int);
 extern "C" void MeleeNativeNetplayScene(int) __attribute__((weak));
+extern "C" void MeleeNativeStageSceneChange(int scene); // stage_prewarm.cpp
 extern "C" int Player_GetPlayerState(int slot);
 extern "C" int Player_GetPlayerCharacter(int slot);
 // Aurora's page-cache warmer (zalo/aurora-arm dvd.cpp); weak so an older Aurora pin still links.
@@ -39,6 +40,7 @@ static void warm_match_files() {
 extern "C" void MeleeNativeInputScene(int scene) {
     ready_scene=scene;
     if(scene==2) warm_match_files();
+    MeleeNativeStageSceneChange(scene);
     if(MeleeNativeNetplayScene) MeleeNativeNetplayScene(scene);
     if(std::getenv("MELEE_TRACE_INPUT")) std::fprintf(stderr,"[input] ready scene %d\n",scene);
     MeleeNativeRenderCheckScene(scene);
