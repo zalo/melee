@@ -554,6 +554,26 @@ void MeleeNativeNetplayInit(const char* user_path) {
 // local player's pad (physical controller + keyboard/script) in port 0.
 int MeleeNativeNetplayPads(void* output) {
     if (!rt.active || !rt.opened) return 0;
+    // Once a connected session is lost (the other player quit or timed out), show the notice for 3 s, then
+    // restart offline the way a game reset does (title screen, online variables cleared) instead of playing
+    // on alone against an idle port. MELEE_ONLINE_LEAVE_TO_MENU=0 keeps playing offline (old behaviour).
+    {
+        static std::chrono::steady_clock::time_point lost_at{};
+        static const bool leave_to_menu = std::strcmp(env_or("MELEE_ONLINE_LEAVE_TO_MENU", "1"), "0") != 0;
+        const auto& s = rt.session.stats();
+        if (leave_to_menu && s.lost && s.connected && !relaunch_pending) {
+            const auto now = std::chrono::steady_clock::now();
+            if (lost_at == std::chrono::steady_clock::time_point{}) {
+                lost_at = now;
+                logf("the other player left: returning to the menu in 3 s");
+            } else if (now - lost_at > std::chrono::seconds(3)) {
+                logf("the other player left: leaving the session, restarting offline");
+                // Test-harness switches must not carry into the offline restart.
+                for (const char* name : {"MELEE_MATRIX_TEST", "MELEE_INPUT_SCRIPT", "MELEE_INPUT_SCRIPT_ONLINE"}) unsetenv(name);
+                OSResetSystem(0, 0, 0);
+            }
+        }
+    }
     netplay::Pad pads[4];
     std::memcpy(pads, output, sizeof pads);
     netplay::Pad local = pads[0];
@@ -602,7 +622,9 @@ const char* MeleeNativeNetplayOverlayText(void) {
     if (s.lost && !s.connected)
         std::snprintf(text, sizeof text, "ONLINE: the other player did not connect; playing offline");
     else if (s.lost)
-        std::snprintf(text, sizeof text, "ONLINE: connection lost after %u polls; playing offline", s.polls);
+        std::snprintf(text, sizeof text, std::strcmp(env_or("MELEE_ONLINE_LEAVE_TO_MENU", "1"), "0") != 0
+                                             ? "ONLINE: the other player left (after %u polls); returning to the menu"
+                                             : "ONLINE: connection lost after %u polls; playing offline", s.polls);
     else if (s.desync)
         std::snprintf(text, sizeof text, "ONLINE P%d: DESYNC at frame %u (local %08x, remote %08x)", rt.local_port + 1,
                       s.desync_frame, s.desync_local, s.desync_remote);
@@ -670,6 +692,12 @@ void MeleeNativeNetplayMenuTick(void) {
     logf("relaunching into the session as %s with %s", plan.host ? "host" : "guest", plan.peer.c_str());
     relaunch_pending = true;
     OSResetSystem(0, 0, 0);
+}
+
+// Called by MeleeNativeQuit and the SIGTERM/SIGINT/SIGHUP handler (runtime_main.cpp): the other player
+// ends the session at once instead of after the stall timeout.
+extern "C" void MeleeNativeNetplayByeOnExit(void) {
+    if (rt.active && rt.opened && !relaunch_pending) rt.session.send_bye_on_exit();
 }
 
 // A reset requested by the game itself leaves the session: the next boot is offline again.

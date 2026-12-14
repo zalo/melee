@@ -105,6 +105,9 @@ public:
     // Simulation digest for a logic frame, from the game thread after the frame's update.
     void frame_hash(uint32_t frame, uint32_t hash);
     void send_bye();
+    // send_bye() for an exit path (a signal handler, _exit): header-only datagrams, sendto and
+    // clock_gettime only, both async-signal-safe.
+    void send_bye_on_exit() const;
     // Drains the socket; poll() does this itself, this is for idle screens.
     void pump() { receive(); }
 

@@ -152,6 +152,27 @@ int main() {
         CHECK(a.stats.keepalives >= 4);
         std::fprintf(stderr, "loading peer ok: worst stall %.0f ms, %u keepalives\n", a.stats.worst_stall_ms, a.stats.keepalives);
     }
+    // 6. A peer that quits (exit hotkey / Start+Select) says bye, so the other side ends the session at
+    //    once instead of freezing for the whole stall timeout.
+    {
+        Session a, b;
+        auto ca = config(0, 40011, 40012);
+        ca.stall_timeout_ms = 30000;
+        CHECK(a.open(ca));
+        CHECK(b.open(config(1, 40012, 40011)));
+        std::thread tb([&] { for (unsigned p = 0; p < 30; ++p) { Pad out[4]; b.poll(pad_for(1, p), out); } });
+        for (unsigned p = 0; p < 30; ++p) { Pad out[4]; a.poll(pad_for(0, p), out); }
+        tb.join();
+        b.send_bye_on_exit();
+        const auto t0 = std::chrono::steady_clock::now();
+        bool alive = true;
+        for (unsigned p = 30; p < 200 && alive; ++p) { Pad out[4]; alive = a.poll(pad_for(0, p), out); }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "bye on exit: lost %d after %.0f ms\n", a.stats().lost, ms);
+        CHECK(!alive && a.stats().lost);
+        CHECK(ms < 2000);
+        b.close();
+    }
     std::fprintf(stderr, "netplay_test: all ok\n");
     return 0;
 }

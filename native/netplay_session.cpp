@@ -104,6 +104,22 @@ void Session::send_keepalive() {
     sendto(socket_, &packet, offsetof(Packet, pads), 0, reinterpret_cast<sockaddr*>(peer_), sizeof *peer_);
 }
 
+// Leaving by the launcher's exit hotkey (SIGTERM) or Start+Select (_exit) used to send nothing, so the
+// other player froze until the stall timeout before "connection lost". Built like a keepalive, type kBye.
+void Session::send_bye_on_exit() const {
+    if (socket_ < 0 || !peer_) return;
+    Packet packet{};
+    packet.magic = kMagic;
+    packet.version = kProtocolVersion;
+    packet.type = kBye;
+    packet.player = static_cast<uint8_t>(config_.local_player);
+    packet.delay = static_cast<uint8_t>(config_.delay);
+    packet.build = config_.build;
+    packet.send_ms = now_ms();
+    for (int i = 0; i < 3; ++i)
+        sendto(socket_, &packet, offsetof(Packet, pads), 0, reinterpret_cast<sockaddr*>(peer_), sizeof *peer_);
+}
+
 void Session::send_packet(uint8_t type) {
     if (socket_ < 0) return;
     Packet packet{};
