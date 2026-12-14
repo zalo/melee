@@ -22,8 +22,11 @@ void completed(s32 result, DVDFileInfo* file) {
 struct Deferred { DVDFileInfo* file; DVDCallback callback; s32 result; };
 std::vector<Deferred> deferred;
 }
+extern "C" void MeleeNativeRollbackWillWrite(const void* ptr, unsigned long len);
 extern "C" BOOL MeleeNativeDVDReadAsyncPrio(DVDFileInfo* file, void* destination, s32 size,
                                             s32 offset, DVDCallback callback, s32 priority) {
+    // Rollback: MEM1 may be write-protected (hot-page snapshots); open the pages first.
+    MeleeNativeRollbackWillWrite(destination, size > 0 ? static_cast<unsigned long>(size) : 0);
     if (MeleeNativeDeterministicIO()) {
         const s32 result = DVDReadPrio(file, destination, size, offset, priority);
         const auto enabled = OSDisableInterrupts();
@@ -41,6 +44,15 @@ extern "C" BOOL MeleeNativeDVDReadAsyncPrio(DVDFileInfo* file, void* destination
 }
 extern "C" int MeleeNativeArqDeferredPending(void);
 extern "C" int MeleeNativeDeferredIOPending(void) { return !deferred.empty() || MeleeNativeArqDeferredPending(); }
+extern "C" unsigned MeleeNativeArqDiscardDeferred(void);
+// Rollback: drop completions queued by undone frames (the re-run frames issue their reads again).
+extern "C" unsigned MeleeNativeDeferredIODiscard(void) {
+    const auto enabled = OSDisableInterrupts();
+    const unsigned n = static_cast<unsigned>(deferred.size());
+    deferred.clear();
+    OSRestoreInterrupts(enabled);
+    return n + MeleeNativeArqDiscardDeferred();
+}
 // Called from the VI loop and when the game thread re-enables interrupts (os_runtime.c);
 // completions may queue further reads, so snapshot first.
 extern "C" void MeleeNativePumpDvd(void) {

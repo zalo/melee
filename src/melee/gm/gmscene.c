@@ -1,7 +1,10 @@
 #include "gmscene.h"
 #ifdef MELEE_NATIVE
+#include <string.h>
+
 #include <dolphin/vi.h>
 void MeleeNativeGameFrame(void);
+void MeleeNativeProcTracePoint(const char* label);
 #endif
 
 #include "gm_1A36.h"
@@ -272,6 +275,189 @@ static inline u64 maybe_gm_801A48A4(u8 i)
     }
 }
 
+#ifdef MELEE_NATIVE
+/* Rollback: one logic frame of the scene loop below, unchanged, as a function
+ * so rollback.cpp can re-run frames without drawing them (resimulation).
+ * Returns 1 when the test freeze skipped the frame, else 0; the caller checks
+ * gm_80479D58.unk_C for a scene change. */
+static void (*gm_scene_on_frame)(void);
+static int gm_SceneLogicFrame(void)
+{
+    struct gm_80479D58_t* temp_r25 = &gm_80479D58;
+    void (*on_frame)(void) = gm_scene_on_frame;
+    HSD_PerfSetStartTime();
+#ifdef MELEE_NATIVE
+    {
+        void MeleeNativeProcTraceFrame(void);
+        MeleeNativeProcTraceFrame();
+    }
+#endif
+    lb_800198E0();
+    {
+        int MeleeNativeTestFreeze(void);
+        if (MeleeNativeTestFreeze()) {
+            return 1;
+        }
+    }
+    if (db_HasOverlays()) {
+        gm_801A4970(&temp_r25->unk_10.db_input);
+    }
+    if (gm_801A46B8(0) || !gm_GetDbPauseFlag(0)) {
+        temp_r25->unk_10.unk_38_0 = true;
+    } else {
+        temp_r25->unk_10.unk_38_0 = false;
+    }
+    if (gm_80479D58.unk_10.unk_38_0) {
+        lb_80019900();
+        if (lb_80019A30(0)) {
+            gm_EvaluateAllControllerInputs();
+        }
+#ifdef MELEE_NATIVE
+        MeleeNativeProcTracePoint("after-input");
+#endif
+        if (lb_80019A30(0) && on_frame != NULL) {
+            on_frame();
+        }
+#ifdef MELEE_NATIVE
+        MeleeNativeProcTracePoint("after-onframe");
+#endif
+    }
+    if (gm_80479D58.unk_10.x0 != gm_80479D58.unk_10.x1 ||
+        temp_r25->unk_10.x2 != temp_r25->unk_10.x3)
+    {
+        temp_r25->unk_10.unk_20 = maybe_gm_801A48A4(temp_r25->unk_10.x0);
+        temp_r25->unk_10.x1 = temp_r25->unk_10.x0;
+        temp_r25->unk_10.x3 = temp_r25->unk_10.x2;
+        temp_r25->unk_10.x2 = 0;
+    }
+    temp_r25->unk_10.unk_28 = temp_r25->unk_10.unk_20;
+    if (!lb_80019A30(0)) {
+        temp_r25->unk_10.unk_28 |= gm_803DA8C8[temp_r25->unk_10.unk_34];
+    }
+    if (!lb_80019A30(1)) {
+        temp_r25->unk_10.unk_28 |= ~gm_803DA8C8[temp_r25->unk_10.unk_34];
+    }
+    if (DbLevel >= DbLKind_DebugRom) {
+        db_CheckScreenshot();
+    }
+#ifdef MELEE_NATIVE
+    MeleeNativeProcTracePoint("before-audio");
+#endif
+    lbAudioAx_80027DF8();
+    if (temp_r25->unk_10.pre_gobj_proc != NULL) {
+        temp_r25->unk_10.pre_gobj_proc();
+    }
+    HSD_GObj_RunProcs();
+#ifdef MELEE_NATIVE
+    MeleeNativeProcTracePoint("after-procs");
+    void MeleeNativeMatrixTick(void);
+    MeleeNativeMatrixTick();
+    MeleeNativeProcTracePoint("after-matrixtick");
+    {
+        int MeleeNativeRollbackInMatch(void);
+        void MeleeNativeCameraLogicSync(void);
+        void MeleeNativeFighterKoSync(void);
+        void MeleeNativeJObjMatrixSync(void);
+        if (MeleeNativeRollbackInMatch()) {
+            MeleeNativeCameraLogicSync();
+            MeleeNativeFighterKoSync();
+            MeleeNativeJObjMatrixSync(); /* logic sees the same joint matrices
+                                            drawn or not */
+            {
+                void MeleeNativeFighterScreenSync(void);
+                void MeleeNativeMagnifySync(void);
+                MeleeNativeFighterScreenSync(); /* off-screen flags in logic,
+                                                   not draw */
+                MeleeNativeMagnifySync();
+            }
+        }
+        MeleeNativeProcTracePoint("after-logicsync");
+    }
+#endif
+    if (temp_r25->unk_0 != -2) {
+        temp_r25->unk_0++;
+    }
+    if (gm_80479D58.unk_10.unk_38_0 && lb_80019A30(0)) {
+        if (temp_r25->unk_8 != -2) {
+            temp_r25->unk_8++;
+        }
+    }
+    HSD_PerfSetCPUTime();
+    if (DbLevel >= DbLKind_DebugRom) {
+        OSCheckActiveThreads();
+    }
+    gmMainLib_8046B0F0.xC = false;
+    return 0;
+}
+
+/* rollback.cpp's view of the scene loop: run one frame with a given raw pad
+ * poll (resimulation), and save / put back the live pad queue around a
+ * rollback (the queue holds polls the device made after the restored frame;
+ * they belong to the present, not to the restored past). */
+int MeleeNativeRollbackRunFrame(const void* raw_poll)
+{
+    PadLibData* p = &HSD_PadLibData;
+    if (raw_poll != NULL && p->queue != NULL) {
+        memcpy(&p->queue[p->qread], raw_poll, sizeof(HSD_PadData));
+        p->qcount = 1;
+    }
+    return gm_SceneLogicFrame();
+}
+int MeleeNativeRollbackPollSize(void)
+{
+    return (int) sizeof(HSD_PadData);
+}
+int MeleeNativeRollbackSceneEnding(void)
+{
+    return gm_80479D58.unk_C != 0;
+}
+/* The raw poll the next frame will consume, or NULL when the queue is empty.
+ */
+int MeleeNativeRollbackQueueCount(void)
+{
+    return HSD_PadLibData.qcount;
+}
+void* MeleeNativeRollbackNextPoll(void)
+{
+    PadLibData* p = &HSD_PadLibData;
+    return (p->queue != NULL && p->qcount > 0) ? (void*) &p->queue[p->qread]
+                                               : NULL;
+}
+size_t MeleeNativeRollbackPadQueueSave(void* out, size_t cap)
+{
+    PadLibData* p = &HSD_PadLibData;
+    size_t need =
+        sizeof(PadLibData) + (p->queue ? p->qnum * sizeof(HSD_PadData) : 0);
+    if (out == NULL || cap < need) {
+        return need;
+    }
+    memcpy(out, p, sizeof(PadLibData));
+    if (p->queue) {
+        memcpy((char*) out + sizeof(PadLibData), p->queue,
+               p->qnum * sizeof(HSD_PadData));
+    }
+    return need;
+}
+void MeleeNativeRollbackPadQueueRestore(const void* in)
+{
+    /* Only the poll queue is live (host) data: the rumble lists in rumble_info
+     * belong to the game state the re-run frames just produced. Putting the
+     * whole struct back crossed them (online freeze in HSD_PadRumbleFree: a
+     * free list from before the rewind with rumble entries from after). */
+    PadLibData* p = &HSD_PadLibData;
+    const PadLibData* saved = (const PadLibData*) in;
+    p->qread = saved->qread;
+    p->qwrite = saved->qwrite;
+    p->qcount = saved->qcount;
+    p->reset_switch_status = saved->reset_switch_status;
+    p->reset_switch = saved->reset_switch;
+    if (p->queue) {
+        memcpy(p->queue, (const char*) in + sizeof(PadLibData),
+               p->qnum * sizeof(HSD_PadData));
+    }
+}
+#endif
+
 void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
 {
     int pad_queue_count;
@@ -327,7 +513,20 @@ void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
             extern int MeleeNativeDeterministicIO(void);
             static int force_1_1 = -1;
             if (force_1_1 < 0) { const char* v = getenv("MELEE_FORCE_1_1"); force_1_1 = v && *v && *v != '0'; }
-            if ((MeleeNativeDeterministicIO() || force_1_1) && pad_queue_count > 1) pad_queue_count = 1;
+            /* MELEE_CATCHUP_DET=1 lifts the clamp in deterministic/online mode
+             * (test only): the rollback sync test re-runs frames without
+             * drawing and checks they match, which is the same question. Off
+             * by default until those tests pass over whole matches. */
+            static int catchup_det = -1;
+            if (catchup_det < 0) {
+                const char* v = getenv("MELEE_CATCHUP_DET");
+                catchup_det = v && *v && *v != '0';
+            }
+            if ((MeleeNativeDeterministicIO() || force_1_1) && !catchup_det &&
+                pad_queue_count > 1)
+            {
+                pad_queue_count = 1;
+            }
         }
 #endif
 
@@ -336,6 +535,30 @@ void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
             break;
         }
 
+#ifdef MELEE_NATIVE
+        gm_scene_on_frame = on_frame;
+        for (i = 0; i < pad_queue_count; i++) {
+            /* Rollback: hooks: Pre saves state / records the poll when a
+             * rollback or the sync test needs it; Post may restore an earlier
+             * state and re-run frames. Both do nothing unless MELEE_ROLLBACK*
+             * is set or an online rollback session is active. */
+            void MeleeNativeRollbackPreFrame(void);
+            void MeleeNativeRollbackPostFrame(int skipped);
+            int skipped;
+            MeleeNativeProcTracePoint("before-prehook");
+            MeleeNativeRollbackPreFrame();
+            MeleeNativeProcTracePoint("after-prehook");
+            skipped = gm_SceneLogicFrame();
+            if (skipped) {
+                continue;
+            }
+            MeleeNativeRollbackPostFrame(skipped);
+            MeleeNativeProcTracePoint("after-posthook");
+            if (temp_r25->unk_C != 0) {
+                break;
+            }
+        }
+#else
         for (i = 0; i < pad_queue_count; i++) {
             HSD_PerfSetStartTime();
             lb_800198E0();
@@ -409,11 +632,18 @@ void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
                 break;
             }
         }
+#endif
         if (temp_r25->unk_C == 2) {
             break;
         }
 
+#ifdef MELEE_NATIVE
+        MeleeNativeProcTracePoint("before-lb195");
+#endif
         lb_800195D0();
+#ifdef MELEE_NATIVE
+        MeleeNativeProcTracePoint("after-lb195");
+#endif
         GXInvalidateVtxCache();
         GXInvalidateTexAll();
 #ifdef MELEE_NATIVE
@@ -424,6 +654,10 @@ void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
         void MeleeNativeEnterRenderPhase(void);
         void MeleeNativeExitRenderPhase(void);
         MeleeNativeEnterRenderPhase();
+        {
+            void MeleeNativeRollbackRenderBegin(void);
+            MeleeNativeRollbackRenderBegin();
+        }
 #endif
         HSD_StartRender(HSD_RP_SCREEN);
         HSD_GObj_80390FC0();
@@ -432,7 +666,12 @@ void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
         HSD_VICopyXFBAsync(HSD_RP_SCREEN);
 #ifdef MELEE_NATIVE
         MeleeNativeExitRenderPhase();
+        {
+            void MeleeNativeRollbackRenderEnd(void);
+            MeleeNativeRollbackRenderEnd();
+        }
         MeleeNativeGameFrame();
+        MeleeNativeProcTracePoint("after-render");
 #endif
         if (temp_r25->unk_4 != -2U) {
             temp_r25->unk_4++;

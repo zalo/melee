@@ -12,8 +12,10 @@ static int ready_scene=-1;
 extern "C" void MeleeNativeRenderCheckScene(int);
 extern "C" void MeleeNativeMatrixScene(int);
 extern "C" void MeleeNativeNetplayScene(int) __attribute__((weak));
+extern "C" void MeleeNativeRollbackScene(int scene);
 extern "C" void MeleeNativeInputScene(int scene) {
     ready_scene=scene;
+    MeleeNativeRollbackScene(scene);
     if(MeleeNativeNetplayScene) MeleeNativeNetplayScene(scene);
     if(std::getenv("MELEE_TRACE_INPUT")) std::fprintf(stderr,"[input] ready scene %d\n",scene);
     MeleeNativeRenderCheckScene(scene);

@@ -151,7 +151,8 @@ struct FpsOverlay {
 } fps_overlay;
 }
 extern "C" {
-void MeleeNativeGameFrame(void) { ++measured_game_frames; }
+unsigned melee_native_game_renders; // renders since boot, for MELEE_ROLLBACK_TRACE lines
+void MeleeNativeGameFrame(void) { ++measured_game_frames; ++melee_native_game_renders; }
 void MeleeNativeCheckFrame(void);
 void MeleeNativeFrameReady(void) { frame_ready = true; }
 void MeleeNativePumpCards(void);
@@ -193,6 +194,18 @@ void VIWaitForRetrace(void) {
             list->AddRectFilled(ImVec2(origin.x - 3.0f, origin.y - 2.0f), ImVec2(origin.x + size.x + 3.0f, origin.y + size.y + 2.0f),
                                 IM_COL32(0, 0, 0, 170));
             list->AddText(origin, MeleeNativeNetplayOverlayIsWarning() ? IM_COL32(255, 96, 96, 255) : IM_COL32(230, 230, 230, 255), status);
+        }
+        // "The other player left. Returning to the menu..." for the 3 s before the offline restart.
+        if (const char* notice = MeleeNativeNetplayLeaveNotice()) {
+            auto* list = ImGui::GetForegroundDrawList();
+            const ImVec2 display = ImGui::GetIO().DisplaySize;
+            const float scale = display.y / 480.0f, font_size = 26.0f * scale;
+            ImFont* font = ImGui::GetFont();
+            const ImVec2 size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, notice);
+            const ImVec2 origin((display.x - size.x) * 0.5f, (display.y - size.y) * 0.5f);
+            list->AddRectFilled(ImVec2(origin.x - 12.0f * scale, origin.y - 8.0f * scale),
+                                ImVec2(origin.x + size.x + 12.0f * scale, origin.y + size.y + 8.0f * scale), IM_COL32(0, 0, 0, 210));
+            list->AddText(font, font_size, origin, IM_COL32(255, 255, 255, 255), notice);
         }
         if (MeleeNativeShowFps()) fps_overlay.draw();
         aurora_end_frame(); frame_active = false;
@@ -261,6 +274,10 @@ void VIWaitForRetrace(void) {
         }
     } else if (frame_active) ++held_retraces;
     next_retrace += frame_period;
+    // Online time sync: this side runs ahead of the others; push the retrace back one period so the game
+    // really loses a frame of time, and delay the alarm clock that queues the pad polls, or the next pump
+    // delivers the held period's poll anyway (two polls, two logic frames, one draw skipped: the hold undone).
+    if (MeleeNativeNetplayTakeTimeSyncHold()) { next_retrace += frame_period; MeleeNativeAlarmHoldFrame(); }
     const auto now = Clock::now();
     // Late by whole periods: deliver one retrace per missed period below (each polls the pads, and
     // Melee's scene loop runs one update per queued poll before it draws), forgive the rest.

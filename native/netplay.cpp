@@ -35,6 +35,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+extern "C" char** environ;
 
 namespace {
 namespace fs = std::filesystem;
@@ -136,18 +137,83 @@ struct Runtime {
     // VS-mode character select screen (the online lobby); the guest's pad stays neutral meanwhile.
     bool autopilot = false;
     bool autopilot_done = false;
+    // 3-4 players: MELEE_ONLINE_PLAYERS=3|4 + MELEE_ONLINE_PEERS. 2 = the original session.
+    int players = 2;
+    std::vector<netplay::PeerConfig> peers;
 } rt;
+
+// MELEE_ONLINE_PEERS for 3-4 players: one entry per GameCube port in port order, comma separated, each
+// "ip" or "ip:udp_port" (default udp port 26263 + port). This device's own entry is skipped, so all
+// devices can share one list, e.g. "192.168.1.10,192.168.1.11,192.168.1.12,192.168.1.13" (P1..P4).
+// "N=ip[:udp]" entries name the port explicitly (1-based) and may come in any order.
+bool parse_peers(const char* text, int players, int local_port, std::vector<netplay::PeerConfig>& out) {
+    out.clear();
+    std::string list = text ? text : "";
+    int next_port = 0;
+    size_t at = 0;
+    while (at <= list.size()) {
+        size_t comma = list.find(',', at);
+        if (comma == std::string::npos) comma = list.size();
+        std::string item = list.substr(at, comma - at);
+        at = comma + 1;
+        while (!item.empty() && item.front() == ' ') item.erase(item.begin());
+        while (!item.empty() && item.back() == ' ') item.pop_back();
+        if (item.empty() || item == "-") { if (comma == list.size()) break; ++next_port; continue; } // "-" = a placeholder
+        int port = next_port++;
+        if (const size_t eq = item.find('='); eq != std::string::npos) {
+            port = std::atoi(item.substr(0, eq).c_str()) - 1;
+            item = item.substr(eq + 1);
+            next_port = port + 1;
+        }
+        if (port < 0 || port >= players) { logf("MELEE_ONLINE_PEERS: entry for player %d, but only %d players", port + 1, players); return false; }
+        if (port == local_port) continue; // ourselves
+        netplay::PeerConfig peer;
+        peer.port = port;
+        peer.udp_port = static_cast<uint16_t>(26263 + port);
+        if (const size_t colon = item.find(':'); colon != std::string::npos) {
+            peer.udp_port = static_cast<uint16_t>(std::strtoul(item.substr(colon + 1).c_str(), nullptr, 10));
+            item = item.substr(0, colon);
+        }
+        peer.ip = item;
+        for (const auto& other : out)
+            if (other.port == port) { logf("MELEE_ONLINE_PEERS: player %d listed twice", port + 1); return false; }
+        out.push_back(peer);
+        if (comma == list.size()) break;
+    }
+    if (static_cast<int>(out.size()) != players - 1) {
+        logf("MELEE_ONLINE_PEERS: %d players need %d other players, found %zu", players, players - 1, out.size());
+        return false;
+    }
+    return true;
+}
 
 void configure_from_env() {
     const char* role = std::getenv("MELEE_ONLINE_ROLE");
     if (!role || !*role) return;
     rt.active = true;
     rt.host = std::strcmp(role, "host") == 0;
-    rt.local_port = std::atoi(env_or("MELEE_ONLINE_PORT", rt.host ? "0" : "1")) != 0 ? 1 : 0;
+    rt.players = std::atoi(env_or("MELEE_ONLINE_PLAYERS", "2"));
+    if (rt.players < 2 || rt.players > 4) rt.players = 2;
+    if (rt.players == 2) {
+        rt.local_port = std::atoi(env_or("MELEE_ONLINE_PORT", rt.host ? "0" : "1")) != 0 ? 1 : 0;
+    } else {
+        // 3-4 players: MELEE_ONLINE_PORT is this device's port, 0-based (the host is 0).
+        rt.local_port = std::atoi(env_or("MELEE_ONLINE_PORT", rt.host ? "0" : "1"));
+        if (rt.local_port < 0 || rt.local_port >= rt.players) rt.local_port = rt.host ? 0 : 1;
+    }
     rt.delay = static_cast<unsigned>(std::strtoul(env_or("MELEE_ONLINE_DELAY", "3"), nullptr, 10));
     if (rt.delay < 1) rt.delay = 1;
     if (rt.delay > 15) rt.delay = 15;
     rt.peer = env_or("MELEE_ONLINE_PEER", "");
+    if (rt.players > 2) {
+        if (parse_peers(std::getenv("MELEE_ONLINE_PEERS"), rt.players, rt.local_port, rt.peers)) {
+            rt.peer.clear();
+            for (const auto& p : rt.peers) rt.peer += (rt.peer.empty() ? "" : ",") + p.ip;
+        } else {
+            rt.peers.clear();
+            rt.peer.clear(); // open_session reports it and plays offline
+        }
+    }
     rt.autopilot = std::strcmp(env_or("MELEE_ONLINE_AUTOPILOT", "0"), "0") != 0;
 }
 
@@ -168,24 +234,103 @@ netplay::Pad autopilot_pad() {
     return pad;
 }
 
+// A 16-bit digest of the settings that can change the simulation: every MELEE_* / AURORA_* variable
+// except per-device and diagnostic ones. Sent with every packet; a peer with another digest gets a
+// warning in the log (in testing, one device with a different AURORA_* switch desynced with no other sign).
+
+uint16_t settings_digest() {
+    static const char* const skip[] = {
+        "MELEE_ONLINE_PEER=", "MELEE_ONLINE_PEERS=", "MELEE_ONLINE_PORT=", "MELEE_ONLINE_ROLE=", "MELEE_ONLINE_UDP_LOCAL=",
+        "MELEE_ONLINE_UDP_PEER=", "MELEE_ONLINE_ROLLBACK=", "MELEE_ONLINE_READY_TIMEOUT_MS=", "MELEE_ONLINE_STALL_TIMEOUT_MS=",
+        "MELEE_ONLINE_TEST_LOSS=", "MELEE_ONLINE_TEST_LAG_MS=", "MELEE_ONLINE_LEAVE_TO_MENU=", "MELEE_ROLLBACK_TRACE=",
+        "MELEE_ROLLBACK_PROCTRACE=", "MELEE_ROLLBACK_WATCH=", "MELEE_ROLLBACK_DIAG=", "MELEE_ROLLBACK_SNAP=",
+        "MELEE_ROLLBACK_HOT_GLOBALS=", "MELEE_ROLLBACK_WATCHDOG=", "MELEE_SIM_TIMING=", "MELEE_SLOW_FRAME_MS=",
+        "MELEE_STATE_HASH_LOG=", "MELEE_TRACE_PADS=", "MELEE_SHOW_FPS="};
+    std::vector<std::string> kept;
+    for (char** e = environ; e && *e; ++e) {
+        const char* v = *e;
+        if (std::strncmp(v, "MELEE_", 6) != 0 && std::strncmp(v, "AURORA_", 7) != 0) continue;
+        bool drop = false;
+        for (const char* k : skip) drop |= std::strncmp(v, k, std::strlen(k)) == 0;
+        if (!drop) kept.emplace_back(v);
+    }
+    std::sort(kept.begin(), kept.end());
+    uint32_t h = 2166136261u;
+    std::string line;
+    for (const std::string& k : kept) {
+        for (unsigned char c : k) h = (h ^ c) * 16777619u;
+        h = (h ^ '\n') * 16777619u;
+        line += ' ';
+        line += k;
+    }
+    uint16_t d = static_cast<uint16_t>(h ^ (h >> 16));
+    if (!d) d = 1;
+    std::fprintf(stderr, "[netplay] settings %04x:%s\n", d, line.c_str());
+    return d;
+}
+
 bool open_session() {
     if (rt.opened) return true;
-    if (rt.peer.empty()) { logf("MELEE_ONLINE_PEER is not set; playing offline"); rt.active = false; return false; }
+    if (rt.peer.empty()) {
+        logf(rt.players > 2 ? "MELEE_ONLINE_PEERS is missing or wrong; playing offline" : "MELEE_ONLINE_PEER is not set; playing offline");
+        rt.active = false;
+        return false;
+    }
     netplay::Config config;
     config.local_player = rt.local_port;
     config.delay = rt.delay;
     config.peer_ip = rt.peer;
     config.local_udp_port = static_cast<uint16_t>(std::strtoul(env_or("MELEE_ONLINE_UDP_LOCAL", rt.local_port == 0 ? "26263" : "26264"), nullptr, 10));
+    if (rt.players > 2) {
+        config.players = rt.players;
+        config.peers = rt.peers;
+        config.local_udp_port = static_cast<uint16_t>(std::strtoul(
+            env_or("MELEE_ONLINE_UDP_LOCAL", std::to_string(26263 + rt.local_port).c_str()), nullptr, 10));
+    }
     config.peer_udp_port = static_cast<uint16_t>(std::strtoul(env_or("MELEE_ONLINE_UDP_PEER", rt.local_port == 0 ? "26264" : "26263"), nullptr, 10));
     config.build = build_digest();
+    config.settings = settings_digest();
     config.ready_timeout_ms = static_cast<unsigned>(std::strtoul(env_or("MELEE_ONLINE_READY_TIMEOUT_MS", "90000"), nullptr, 10));
     config.stall_timeout_ms = static_cast<unsigned>(std::strtoul(env_or("MELEE_ONLINE_STALL_TIMEOUT_MS", "10000"), nullptr, 10));
     config.test_loss_percent = static_cast<unsigned>(std::strtoul(env_or("MELEE_ONLINE_TEST_LOSS", "0"), nullptr, 10));
     if (config.test_loss_percent) logf("TEST: dropping %u%% of outgoing input packets", config.test_loss_percent);
+    {
+        // MELEE_ONLINE_TEST_LAG_MS=N holds every packet this device receives N ms (0-500): added latency
+        // for demos (set it on both devices for +2N ms round trip) and tests.
+        unsigned lag = static_cast<unsigned>(std::strtoul(env_or("MELEE_ONLINE_TEST_LAG_MS", "0"), nullptr, 10));
+        config.test_lag_ms = lag > 500 ? 500 : lag;
+        if (config.test_lag_ms) logf("TEST: holding every received packet %u ms (added latency)", config.test_lag_ms);
+    }
+    // Rollback: MELEE_ONLINE_ROLLBACK=N lets up to N polls run on predicted
+    // remote input inside a match (rollback.cpp re-simulates when a guess was wrong). Needs the same
+    // binary on both sides; N may differ per side. 0 = the port's plain lockstep.
+    {
+        unsigned n = static_cast<unsigned>(std::strtoul(env_or("MELEE_ONLINE_ROLLBACK", "0"), nullptr, 10));
+        config.rollback_frames = n > 8 ? 8 : n;
+        // 3-4 players: each re-run frame costs ~3.0 ms with 2 fighters,
+        // 3.5 with 3 and 4.3 with 4 (p95 7.3, plus a 6.3 ms save per guessed frame), so deep rollbacks blow the
+        // frame budget with more players. Cap the window at 5 frames for 3 players and 4 for 4;
+        // MELEE_ONLINE_ROLLBACK_CAP=N (tests) replaces the cap. 2 players: no cap, as before.
+        if (rt.players > 2 && config.rollback_frames) {
+            unsigned cap = rt.players == 3 ? 5u : 4u;
+            if (const char* v = std::getenv("MELEE_ONLINE_ROLLBACK_CAP"); v && *v) cap = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
+            if (cap > 8) cap = 8;
+            if (config.rollback_frames > cap) {
+                logf("rollback: window %u capped to %u for %d players", config.rollback_frames, cap, rt.players);
+                config.rollback_frames = cap;
+            }
+        }
+        if (config.rollback_frames) logf("rollback: up to %u predicted frames in matches", config.rollback_frames);
+    }
+    // MELEE_ONLINE_TIME_SYNC=0 goes back to the older one-sided lead (both sides must match).
+    config.time_sync = std::strtoul(env_or("MELEE_ONLINE_TIME_SYNC", "1"), nullptr, 10) ? 1 : 0;
     config.log = [](const std::string& text) { std::fprintf(stderr, "[%s]\n", text.c_str()); };
     if (!rt.session.open(config)) { rt.active = false; return false; }
     rt.opened = true;
-    logf("session: %s, player %d, delay %u, build %08x", rt.host ? "host" : "guest", rt.local_port + 1, rt.delay, config.build);
+    if (rt.players > 2)
+        logf("session: %s, player %d of %d, delay %u, build %08x", rt.host ? "host" : "guest", rt.local_port + 1, rt.players, rt.delay, config.build);
+    else
+        logf("session: %s, player %d, delay %u, build %08x", rt.host ? "host" : "guest", rt.local_port + 1, rt.delay, config.build);
     return true;
 }
 
@@ -205,16 +350,33 @@ struct SessionPlan {
     unsigned delay = 3;
     std::string card_dir; // guest: the copied save
     int debug_overlays = 0, debug_level = 0; // the host's, applied on both sides
+    // 3-4 players: the host starts with however many joined (2-4 players).
+    int players = 2;
+    int port = 0;          // this device's GameCube port
+    std::string peers;     // 3-4 players: MELEE_ONLINE_PEERS (one address per port, "-" for this device)
+};
+
+// A guest that finished the handshake and waits in the host's lobby for the host to start.
+struct JoinedGuest {
+    int fd = -1;
+    std::string ip, name;
+    unsigned rtt_ms = 0;
 };
 
 class Lobby {
 public:
     void enter();      // listen for beacons
     void leave();
-    void host();
+    void host();           // host a lobby; pressed again with players in it, start the match
     void join(int index);
     bool hosting() const { return hosting_; }
+    int joined() const { return joined_count_; } // guests waiting in this host's lobby
     std::vector<HostEntry> hosts() const { std::lock_guard lock(mutex_); return hosts_; }
+    // Lobby (MELEE_LOBBY_STYLE=melee): who sits where, as this device knows it.
+    // Host: [this device, guests in join order]. Guest waiting in a lobby: [the host, this device].
+    std::vector<std::string> seats() const { std::lock_guard lock(mutex_); return seats_; }
+    bool guest_waiting() const { return guest_waiting_; }
+    void stop_hosting() { stop_request_ = true; }
     std::string status() const { std::lock_guard lock(mutex_); return status_; }
     SessionPlan take_plan() { std::lock_guard lock(mutex_); SessionPlan p = plan_; return p; }
 
@@ -225,8 +387,12 @@ private:
     void read_beacons();
     void accept_guest();
     void connect_to(const HostEntry& target);
-    bool handshake_host(int fd, const std::string& guest_ip);
+    bool handshake_host(int fd, const std::string& guest_ip, unsigned& rtt_ms, std::string& name);
     bool handshake_guest(int fd, const HostEntry& target);
+    void drop_gone_guests();
+    void start_match();
+    void close_guests();
+    void update_joined_status();
     static bool send_all(int fd, const void* data, size_t size);
     static bool recv_all(int fd, void* data, size_t size);
 
@@ -234,6 +400,17 @@ private:
     std::atomic_bool running_{false};
     std::atomic_bool hosting_{false};
     std::atomic_int join_request_{-1};
+    std::atomic_bool start_request_{false};
+    std::atomic_int joined_count_{0};
+    std::atomic_bool stop_request_{false};
+    std::atomic_bool guest_waiting_{false};
+    std::vector<std::string> seats_; // mutex_
+    void publish_host_seats() {
+        std::lock_guard lock(mutex_);
+        seats_.assign(1, device_name());
+        for (const auto& g : guests_) seats_.push_back(g.name);
+    }
+    std::vector<JoinedGuest> guests_; // lobby thread only
     mutable std::mutex mutex_;
     std::vector<HostEntry> hosts_;
     std::string status_;
@@ -248,7 +425,11 @@ struct Hello { uint32_t magic; uint8_t version; uint8_t reserved[3]; uint32_t bu
 // diverged on the title's first frame because one side had the debug overlays on.
 struct SessionHeader { uint32_t seed; uint8_t delay; uint8_t guest_port; uint16_t file_count; uint8_t debug_overlays; uint8_t debug_level; uint8_t reserved[2]; };
 struct FileHeader { uint16_t name_length; uint16_t reserved; uint32_t size; };
+// 3-4 players: the host's "start now" to each waiting guest. ips[port] = that player's IPv4 as the
+// host sees it (network order); 0 for the host itself (the guest uses the address it connected to).
+struct StartMessage { uint32_t magic; uint8_t players; uint8_t your_port; uint8_t delay; uint8_t reserved; uint32_t seed; uint32_t ips[4]; };
 #pragma pack(pop)
+constexpr uint32_t kStartMagic = 0x5452544Du; // "MTRT"
 
 bool Lobby::send_all(int fd, const void* data, size_t size) {
     const char* p = static_cast<const char*>(data);
@@ -286,9 +467,14 @@ void Lobby::leave() {
 
 void Lobby::host() {
     if (!running_) enter();
-    if (hosting_) return;
+    if (!hosting_) { std::lock_guard lock(mutex_); seats_.assign(1, device_name()); }
+    if (hosting_) {
+        // The host decides when to play, with however many have joined.
+        if (joined_count_ > 0) start_request_ = true;
+        return;
+    }
     hosting_ = true;
-    set_status("Hosting: waiting for a player. This device is " + local_address());
+    set_status("Hosting: waiting for players. This device is " + local_address());
 }
 
 void Lobby::join(int index) {
@@ -318,16 +504,26 @@ void Lobby::run() {
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
             addr.sin_port = htons(kControlPort);
-            if (bind(listen_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 || listen(listen_, 1) < 0) {
+            if (bind(listen_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0 || listen(listen_, 3) < 0) {
                 set_status(std::string("Cannot host: ") + strerror(errno));
                 close(listen_); listen_ = -1; hosting_ = false;
             } else {
                 fcntl(listen_, F_SETFL, fcntl(listen_, F_GETFL) | O_NONBLOCK);
             }
         }
-        if (hosting_) send_beacons();
+        if (hosting_ && static_cast<int>(guests_.size()) < 3) send_beacons(); // a full lobby stops announcing
         read_beacons();
         if (hosting_ && listen_ >= 0) accept_guest();
+        if (hosting_) drop_gone_guests();
+        if (hosting_ && start_request_.exchange(false)) start_match();
+        if (stop_request_.exchange(false) && hosting_) {
+            // Lobby: "Close lobby". Waiting guests see the connection close.
+            close_guests();
+            if (listen_ >= 0) { close(listen_); listen_ = -1; }
+            hosting_ = false;
+            { std::lock_guard lock(mutex_); seats_.clear(); }
+            set_status("Searching for hosts on this network...");
+        }
         const int request = join_request_.exchange(-1);
         if (request >= 0) {
             HostEntry target;
@@ -346,6 +542,7 @@ void Lobby::run() {
         pollfd fds[2] = {{beacon_in_, POLLIN, 0}, {listen_, POLLIN, 0}};
         poll(fds, listen_ >= 0 ? 2 : 1, 150);
     }
+    close_guests();
     if (listen_ >= 0) close(listen_);
     close(beacon_in_);
     close(beacon_out_);
@@ -411,10 +608,92 @@ void Lobby::accept_guest() {
     timeval timeout{10, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    if (guests_.size() >= 3) { close(fd); return; } // four players at most
     set_status(std::string("Player joining from ") + ip + "...");
-    const bool ok = handshake_host(fd, ip);
-    close(fd);
-    if (ok) set_status(std::string("Connected to ") + ip + ". Starting...");
+    unsigned rtt_ms = 0;
+    std::string name;
+    if (!handshake_host(fd, ip, rtt_ms, name)) { close(fd); update_joined_status(); return; }
+    // 3-4 players: the guest stays connected and waits; the host starts when it wants to.
+    guests_.push_back({fd, ip, name, rtt_ms});
+    joined_count_ = static_cast<int>(guests_.size());
+    publish_host_seats();
+    update_joined_status();
+}
+
+void Lobby::update_joined_status() {
+    if (guests_.empty()) { set_status("Hosting: waiting for players. This device is " + local_address()); return; }
+    std::string text = std::to_string(guests_.size() + 1) + " players: you";
+    for (const auto& g : guests_) text += ", " + g.name;
+    text += ". Press Host again to start";
+    if (guests_.size() < 3) text += " (more can still join)";
+    set_status(text + ".");
+}
+
+void Lobby::close_guests() {
+    for (auto& g : guests_) if (g.fd >= 0) close(g.fd);
+    guests_.clear();
+    joined_count_ = 0;
+    publish_host_seats();
+}
+
+// A guest that left the lobby (closed its connection) gives its place back.
+void Lobby::drop_gone_guests() {
+    bool changed = false;
+    for (size_t i = 0; i < guests_.size();) {
+        pollfd p{guests_[i].fd, POLLIN, 0};
+        char byte;
+        if (poll(&p, 1, 0) > 0 && ((p.revents & (POLLHUP | POLLERR)) || recv(guests_[i].fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) <= 0)) {
+            logf("lobby: %s (%s) left", guests_[i].name.c_str(), guests_[i].ip.c_str());
+            close(guests_[i].fd);
+            guests_.erase(guests_.begin() + static_cast<long>(i));
+            changed = true;
+            continue;
+        }
+        ++i;
+    }
+    if (changed) { joined_count_ = static_cast<int>(guests_.size()); publish_host_seats(); update_joined_status(); }
+}
+
+// The host pressed start: tell every waiting guest its port, the players' addresses, the seed and the
+// delay, then relaunch. Two players = exactly the original session plan.
+void Lobby::start_match() {
+    drop_gone_guests();
+    if (guests_.empty()) { set_status("Nobody has joined yet."); return; }
+    uint32_t seed = 0;
+    if (std::ifstream random("/dev/urandom", std::ios::binary); random) random.read(reinterpret_cast<char*>(&seed), sizeof seed);
+    if (!seed) seed = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count()) | 1u;
+    unsigned delay = static_cast<unsigned>(MeleeNativeSettingsData.online_input_delay);
+    if (delay == 0) {
+        // Auto: the slowest link's one-way latency in frames, plus one frame of slack; 1..8.
+        unsigned rtt_ms = 0;
+        for (const auto& g : guests_) rtt_ms = std::max(rtt_ms, g.rtt_ms);
+        delay = (rtt_ms / 2 + 16) / 17 + 1;
+        if (delay < 1) delay = 1;
+        if (delay > 8) delay = 8;
+    }
+    const int players = static_cast<int>(guests_.size()) + 1;
+    StartMessage start{kStartMagic, static_cast<uint8_t>(players), 0, static_cast<uint8_t>(delay), 0, seed, {}};
+    for (size_t i = 0; i < guests_.size(); ++i) inet_pton(AF_INET, guests_[i].ip.c_str(), &start.ips[i + 1]);
+    for (size_t i = 0; i < guests_.size(); ++i) {
+        start.your_port = static_cast<uint8_t>(i + 1);
+        uint32_t ack = 0;
+        if (!send_all(guests_[i].fd, &start, sizeof start) || !recv_all(guests_[i].fd, &ack, sizeof ack) || ack != kAckMagic) {
+            // A guest that vanished at this moment: the others already got the start, so nobody can play.
+            set_status(guests_[i].name + " dropped out while starting; everyone has to join again.");
+            close_guests();
+            return;
+        }
+    }
+    std::string peers = "-";
+    for (const auto& g : guests_) peers += "," + g.ip;
+    logf("host starts the match: %d players, seed %u, delay %u, peers %s", players, seed, delay, peers.c_str());
+    {
+        std::lock_guard lock(mutex_);
+        plan_ = {true, true, guests_[0].ip, seed, delay, {}, MeleeNativeSettingsData.debug_overlays != 0,
+                 MeleeNativeSettingsData.debug_level, players, 0, players > 2 ? peers : std::string()};
+    }
+    set_status("Starting with " + std::to_string(players) + " players...");
+    close_guests();
 }
 
 void Lobby::connect_to(const HostEntry& target) {
@@ -446,7 +725,7 @@ void Lobby::connect_to(const HostEntry& target) {
 std::string host_card_dir(const std::string& user_path) { return user_path + "/USA/Card A"; }
 std::string guest_card_dir(const std::string& user_path) { return user_path + "/USA/Card A.online"; }
 
-bool Lobby::handshake_host(int fd, const std::string& guest_ip) {
+bool Lobby::handshake_host(int fd, const std::string& guest_ip, unsigned& rtt_out, std::string& name_out) {
     Hello hello{kHelloMagic, kHandshakeVersion, {}, build_digest(), {}};
     std::strncpy(hello.name, device_name().c_str(), sizeof hello.name - 1);
     Hello theirs{};
@@ -468,6 +747,11 @@ bool Lobby::handshake_host(int fd, const std::string& guest_ip) {
         delay = (rtt_ms / 2 + 16) / 17 + 1;
         if (delay < 1) delay = 1;
         if (delay > 8) delay = 8;
+        // with rollback on, rollback covers the latency the delay used to hide: cap auto at 2
+        // frames (Slippi's default). Longer one-way trips (up to the 7-frame window) become rollbacks,
+        // not extra input lag; lockstep (MELEE_ONLINE_ROLLBACK unset/0) keeps the old formula.
+        const char* rb = std::getenv("MELEE_ONLINE_ROLLBACK");
+        if (rb && std::atoi(rb) > 0 && delay > 2) delay = 2;
     }
     logf("round trip %u ms, input delay %u frames", rtt_ms, delay);
     std::vector<fs::path> files;
@@ -489,9 +773,11 @@ bool Lobby::handshake_host(int fd, const std::string& guest_ip) {
     }
     uint32_t ack = 0;
     if (!recv_all(fd, &ack, sizeof ack) || ack != kAckMagic) { set_status("Handshake failed: no acknowledgement."); return false; }
-    logf("host handshake done: guest %s (%s), seed %u, delay %u, %zu save files", theirs.name, guest_ip.c_str(), seed, delay, files.size());
-    std::lock_guard lock(mutex_);
-    plan_ = {true, true, guest_ip, seed, delay, {}, header.debug_overlays, header.debug_level};
+    logf("host handshake done: guest %s (%s), %zu save files; waiting for the host to start", theirs.name, guest_ip.c_str(), files.size());
+    // 3-4 players: the session (seed, delay, ports) is decided when the host presses start.
+    rtt_out = rtt_ms;
+    theirs.name[sizeof theirs.name - 1] = '\0';
+    name_out = theirs.name[0] ? theirs.name : guest_ip;
     return true;
 }
 
@@ -523,9 +809,41 @@ bool Lobby::handshake_guest(int fd, const HostEntry& target) {
     }
     const uint32_t ack = kAckMagic;
     if (!send_all(fd, &ack, sizeof ack)) return false;
-    logf("guest handshake done: host %s (%s), seed %u, delay %u, %u save files", theirs.name, target.ip.c_str(), header.seed, header.delay, header.file_count);
+    logf("guest handshake done: host %s (%s), %u save files", theirs.name, target.ip.c_str(), header.file_count);
+    // 3-4 players: wait in the host's lobby until the host starts the match (or closes it).
+    set_status("Joined " + target.name + ". Waiting for the host to start...");
+    { std::lock_guard lock(mutex_); seats_ = {target.name, device_name()}; }
+    guest_waiting_ = true;
+    struct WaitingFlag { std::atomic_bool& flag; std::mutex& m; std::vector<std::string>& seats;
+        ~WaitingFlag() { flag = false; std::lock_guard lock(m); seats.clear(); } } waiting_flag{guest_waiting_, mutex_, seats_};
+    StartMessage start{};
+    size_t have = 0;
+    while (running_) {
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, 150) <= 0) continue;
+        const ssize_t n = recv(fd, reinterpret_cast<char*>(&start) + have, sizeof start - have, 0);
+        if (n <= 0) { set_status("The host closed the lobby."); return false; }
+        have += static_cast<size_t>(n);
+        if (have == sizeof start) break;
+    }
+    if (!running_) return false; // we left the lobby; closing the connection tells the host
+    if (start.magic != kStartMagic || start.players < 2 || start.players > 4 || start.your_port < 1 ||
+        start.your_port >= start.players) { set_status("Bad start message from the host."); return false; }
+    if (!send_all(fd, &ack, sizeof ack)) return false;
+    std::string peers;
+    for (int port = 0; port < start.players; ++port) {
+        if (!peers.empty()) peers += ",";
+        if (port == start.your_port) { peers += "-"; continue; }
+        if (port == 0) { peers += target.ip; continue; }
+        char text[INET_ADDRSTRLEN] = "";
+        inet_ntop(AF_INET, &start.ips[port], text, sizeof text);
+        peers += text;
+    }
+    logf("host started the match: %u players, this is player %u, seed %u, delay %u", start.players, start.your_port + 1u,
+         start.seed, start.delay);
     std::lock_guard lock(mutex_);
-    plan_ = {true, false, target.ip, header.seed, header.delay, dir.string(), header.debug_overlays, header.debug_level};
+    plan_ = {true, false, target.ip, start.seed, start.delay, dir.string(), header.debug_overlays, header.debug_level,
+             start.players, start.your_port, start.players > 2 ? peers : std::string()};
     return true;
 }
 
@@ -538,6 +856,7 @@ extern "C" {
 
 int MeleeNativeNetplayActive(void) { return rt.active; }
 int MeleeNativeNetplayLocalPort(void) { return rt.local_port; }
+unsigned MeleeNativeNetplayPolls(void) { return rt.session.stats().polls; }
 int MeleeNativeNetplayRelaunchPending(void) { return relaunch_pending; }
 
 void MeleeNativeNetplayInit(const char* user_path) {
@@ -550,26 +869,75 @@ void MeleeNativeNetplayInit(const char* user_path) {
     }
 }
 
+// Rollback test (MELEE_ONLINE_TEST_PLAY=1, test only, off by default): in a match the local pad
+// plays itself with a seeded pseudo-random mix of moves (stick, A, B, X jump, R shield; never Start), held
+// 2-24 polls each, so both sides send real, changing inputs and prediction, rollback and the desync check
+// get exercised. The seed differs per side (MELEE_TEST_SEED ^ port). MATRIX_TEST keeps both slots human
+// with it (matrix_runtime.c).
+constexpr int kSceneMatch = 2;
+static netplay::Pad test_play_pad(unsigned poll) {
+    static const bool on = std::strcmp(env_or("MELEE_ONLINE_TEST_PLAY", "0"), "0") != 0;
+    static uint32_t state = 0;
+    static unsigned left = 0;
+    static netplay::Pad held{};
+    if (!on) return netplay::Pad{};
+    if (!state) {
+        state = static_cast<uint32_t>(std::strtoul(env_or("MELEE_TEST_SEED", "1"), nullptr, 10)) ^
+                (0x9E3779B9u * static_cast<uint32_t>(rt.local_port + 1));
+        if (!state) state = 1;
+        logf("test play: seeded pad for player %d", rt.local_port + 1);
+    }
+    auto next = [] { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+    if (poll < 150) return netplay::Pad{}; // let the countdown run
+    if (!left) {
+        held = netplay::Pad{};
+        const uint32_t r = next();
+        left = 2 + r % 23;
+        const int8_t dirs[5][2] = {{0, 0}, {-80, 0}, {80, 0}, {0, 80}, {0, -80}};
+        const auto& d = dirs[(r >> 8) % 5];
+        held.stick_x = d[0];
+        held.stick_y = d[1];
+        switch ((r >> 12) % 6) {
+        case 0: break;                                              // move only
+        case 1: held.button = kPadA; held.analog_a = 0xFF; break;  // attack / tilt / smash
+        case 2: held.button = kPadB; held.analog_b = 0xFF; break;  // special
+        case 3: held.button = 1u << 10; break;                     // X: jump
+        case 4: held.button = 1u << 5; held.trigger_right = 0xFF; break; // R: shield / dodge
+        case 5: held.stick_x = held.stick_y = 0; break;            // let go
+        }
+    }
+    --left;
+    return held;
+}
+
 // From MeleeNativePADRead: output holds the four 12-byte pads as the game will see them, with the
 // local player's pad (physical controller + keyboard/script) in port 0.
+// big centred notice while the session ends (the top status line was easy to miss).
+static std::chrono::steady_clock::time_point leave_notice_at{};
+const char* MeleeNativeNetplayLeaveNotice(void) {
+    if (leave_notice_at == std::chrono::steady_clock::time_point{}) return nullptr;
+    return rt.players > 2 ? "A player left. Returning to the menu..." : "The other player left. Returning to the menu...";
+}
+
 int MeleeNativeNetplayPads(void* output) {
     if (!rt.active || !rt.opened) return 0;
-    // Once a connected session is lost (the other player quit or timed out), show the notice for 3 s, then
-    // restart offline the way a game reset does (title screen, online variables cleared) instead of playing
-    // on alone against an idle port. MELEE_ONLINE_LEAVE_TO_MENU=0 keeps playing offline (old behaviour).
+    // once a connected session is lost (the other player quit or timed out), show the notice
+    // for 3 s, then restart offline the way a game reset does (title screen, online variables cleared)
+    // instead of playing on alone. MELEE_ONLINE_LEAVE_TO_MENU=0 keeps playing offline (old behaviour).
     {
-        static std::chrono::steady_clock::time_point lost_at{};
         static const bool leave_to_menu = std::strcmp(env_or("MELEE_ONLINE_LEAVE_TO_MENU", "1"), "0") != 0;
         const auto& s = rt.session.stats();
         if (leave_to_menu && s.lost && s.connected && !relaunch_pending) {
             const auto now = std::chrono::steady_clock::now();
-            if (lost_at == std::chrono::steady_clock::time_point{}) {
-                lost_at = now;
-                logf("the other player left: returning to the menu in 3 s");
-            } else if (now - lost_at > std::chrono::seconds(3)) {
+            if (leave_notice_at == std::chrono::steady_clock::time_point{}) {
+                leave_notice_at = now;
+                logf("the other player left: notice shown, returning to the menu in 3 s");
+            } else if (now - leave_notice_at > std::chrono::seconds(3)) {
                 logf("the other player left: leaving the session, restarting offline");
-                // Test-harness switches must not carry into the offline restart.
-                for (const char* name : {"MELEE_MATRIX_TEST", "MELEE_INPUT_SCRIPT", "MELEE_INPUT_SCRIPT_ONLINE"}) unsetenv(name);
+                // test-harness switches must not carry into the offline restart (MATRIX_TEST would
+                // start an offline match and panic "Matrix selection mismatch").
+                for (const char* name : {"MELEE_MATRIX_TEST", "MELEE_INPUT_SCRIPT", "MELEE_INPUT_SCRIPT_ONLINE", "MELEE_ONLINE_TEST_PLAY"})
+                    unsetenv(name);
                 OSResetSystem(0, 0, 0);
             }
         }
@@ -588,8 +956,56 @@ int MeleeNativeNetplayPads(void* output) {
             local = rt.local_port == 0 ? autopilot_pad() : netplay::Pad{};
         }
     }
+    // Test play also gets the host through character and stage select by itself: one Start at character
+    // select sometimes didn't take on the devices, so Start is pressed every second until the
+    // scene changes, then A on stage select (MATRIX_TEST has picked the fighters, FORCE_STAGE the stage).
+    static const bool test_play = std::strcmp(env_or("MELEE_ONLINE_TEST_PLAY", "0"), "0") != 0;
+    if (test_play && rt.host && (rt.autopilot_done || !rt.autopilot) && (rt.scene == kSceneCss || rt.scene == 9)) {
+        static int menu_scene = -1;
+        static unsigned menu_polls = 0;
+        if (menu_scene != rt.scene) { menu_scene = rt.scene; menu_polls = 0; }
+        const unsigned t = menu_polls++;
+        if (t >= 90 && t % 60 < 3) {
+            local = netplay::Pad{};
+            local.button = rt.scene == kSceneCss ? kPadStart : kPadA;
+            if (t % 60 == 0) logf("test play: pressing %s on %s", rt.scene == kSceneCss ? "Start" : "A",
+                                  rt.scene == kSceneCss ? "character select" : "stage select");
+        }
+    }
+    // Results: every human player toggles "ready" with Start and the screen leaves when all are
+    // ready, so BOTH sides press Start once (the host alone pressing every second only toggled
+    // its own ready on and off). If the screen is still up 10 s later, press once more.
+    if (test_play && (rt.autopilot_done || !rt.autopilot) && rt.scene == 5) {
+        static unsigned results_polls = 0;
+        static int last_scene = -1;
+        if (last_scene != rt.scene || rt.polls_in_scene == 0) results_polls = 0;
+        last_scene = rt.scene;
+        ++rt.polls_in_scene;
+        const unsigned t = results_polls++;
+        if ((t >= 240 && t < 243) || (t >= 840 && (t - 840) % 600 < 3)) {
+            local = netplay::Pad{};
+            local.button = kPadStart;
+            if (t == 240 || (t >= 840 && (t - 840) % 600 == 0)) logf("test play: pressing Start on results");
+        }
+    }
+    if (rt.scene == kSceneMatch && (rt.autopilot_done || !rt.autopilot)) {
+        static unsigned match_polls = 0;
+        static int last_scene_seen = -1;
+        if (last_scene_seen != rt.scene || rt.polls_in_scene == 0) match_polls = 0;
+        last_scene_seen = rt.scene;
+        ++rt.polls_in_scene;
+        const netplay::Pad played = test_play_pad(match_polls++);
+        if (std::strcmp(env_or("MELEE_ONLINE_TEST_PLAY", "0"), "0") != 0) local = played;
+    }
     netplay::Pad out[4];
     rt.session.poll(local, out);
+    // Rollback: tag every pad set with its poll index in the four spare bytes (byte 11 of
+    // each 12-byte PADStatus, which the game never reads), so rollback.cpp knows which poll the frame
+    // it is about to run consumes, however many polls sit in the game's queue.
+    if (rt.session.rollback_enabled()) {
+        const uint32_t tag = rt.session.stats().polls - 1;
+        for (int port = 0; port < 4; ++port) out[port].reserved = static_cast<uint8_t>(tag >> (8 * port));
+    }
     std::memcpy(output, out, sizeof out);
     // MELEE_TRACE_PADS=lo-hi: the four pads applied at polls lo..hi, to diff the two sides byte for byte.
     static int trace_lo = -1, trace_hi = -1;
@@ -611,6 +1027,33 @@ int MeleeNativeNetplayPads(void* output) {
     return 1;
 }
 
+// ---- Rollback: the session's side, for rollback.cpp -------------------------------------
+unsigned MeleeNativeNetplayRollbackFrames(void) {
+    return (rt.active && rt.opened && !rt.session.stats().lost) ? rt.session.config().rollback_frames : 0;
+}
+void MeleeNativeNetplaySetPrediction(int allowed) { if (rt.opened) rt.session.set_prediction_allowed(allowed != 0); }
+int MeleeNativeNetplayRemotePort(void) { return rt.session.remote_player(); }
+// 3-4 players: every other device's port (bit n = port n), and the pad for one of them.
+int MeleeNativeNetplayRemotePortMask(void) { return static_cast<int>(rt.session.remote_port_mask()); }
+int MeleeNativeNetplayRemotePadPort(int port, unsigned poll, void* pad12) {
+    netplay::Pad pad;
+    const bool real = rt.session.remote_pad(port, poll, pad);
+    std::memcpy(pad12, &pad, sizeof pad);
+    return real ? 1 : 0;
+}
+int MeleeNativeNetplayRemotePad(unsigned poll, void* pad12) {
+    netplay::Pad pad;
+    const bool real = rt.session.remote_pad(poll, pad);
+    std::memcpy(pad12, &pad, sizeof pad);
+    return real ? 1 : 0;
+}
+long long MeleeNativeNetplayFirstMispredict(void) { return rt.session.first_mispredict(); }
+int MeleeNativeNetplayAnyUnconfirmed(void) { return rt.session.any_unconfirmed() ? 1 : 0; }
+void MeleeNativeNetplayWaitRemote(unsigned poll) { rt.session.wait_remote(poll); }
+void MeleeNativeNetplayNoteRollback(unsigned depth) {
+    rt.session.note_rollback(depth);
+}
+
 void MeleeNativeNetplayFrameHash(unsigned frame, unsigned hash) {
     if (rt.active && rt.opened) rt.session.frame_hash(frame, hash);
 }
@@ -625,11 +1068,19 @@ const char* MeleeNativeNetplayOverlayText(void) {
         std::snprintf(text, sizeof text, std::strcmp(env_or("MELEE_ONLINE_LEAVE_TO_MENU", "1"), "0") != 0
                                              ? "ONLINE: the other player left (after %u polls); returning to the menu"
                                              : "ONLINE: connection lost after %u polls; playing offline", s.polls);
+    else if (s.desync && rt.players > 2)
+        std::snprintf(text, sizeof text, "ONLINE P%d: DESYNC with P%d at frame %u (local %08x, remote %08x)", rt.local_port + 1,
+                      s.desync_player + 1, s.desync_frame, s.desync_local, s.desync_remote);
     else if (s.desync)
         std::snprintf(text, sizeof text, "ONLINE P%d: DESYNC at frame %u (local %08x, remote %08x)", rt.local_port + 1,
                       s.desync_frame, s.desync_local, s.desync_remote);
     else if (!s.connected)
-        std::snprintf(text, sizeof text, "ONLINE P%d: waiting for the other player (%s)...", rt.local_port + 1, rt.peer.c_str());
+        std::snprintf(text, sizeof text, rt.players > 2 ? "ONLINE P%d: waiting for the other players (%s)..."
+                                                        : "ONLINE P%d: waiting for the other player (%s)...",
+                      rt.local_port + 1, rt.peer.c_str());
+    else if (rt.session.config().rollback_frames)
+        std::snprintf(text, sizeof text, "ONLINE P%d  delay %u  ping %u ms  rollbacks %u (%u frames re-run)", rt.local_port + 1,
+                      rt.delay, s.ping_ms, s.rollbacks, s.resim_frames);
     else
         std::snprintf(text, sizeof text, "ONLINE P%d  delay %u  ping %u ms  stalls %u (%.0f ms, worst %.0f)", rt.local_port + 1,
                       rt.delay, s.ping_ms, s.stalls, s.stall_ms, s.worst_stall_ms);
@@ -639,16 +1090,36 @@ const char* MeleeNativeNetplayOverlayText(void) {
 }
 int MeleeNativeNetplayOverlayIsWarning(void) { return rt.overlay_warning; }
 
+int MeleeNativeNetplayTakeTimeSyncHold(void) {
+    if (!rt.active || !rt.opened) return 0;
+    return rt.session.take_vi_hold();
+}
+
 // For the periodic [perf] block in log.txt.
 const char* MeleeNativeNetplayStatsLine(void) {
     if (!rt.active || !rt.opened) return nullptr;
-    static char text[240];
+    static char text[600];
     const auto& s = rt.session.stats();
     std::snprintf(text, sizeof text,
                   "[netplay-stats] player=%d connected=%d lost=%d polls=%u stalls=%u stall_ms=%.0f worst_stall_ms=%.0f ping_ms=%u "
-                  "sent=%u received=%u keepalives=%u rejected=%u remote_ack=%u desync=%d desync_frame=%u",
+                  "sent=%u received=%u keepalives=%u rejected=%u remote_ack=%u desync=%d desync_frame=%u"
+                  " rb_window=%u predicted=%u mispredicted=%u rollbacks=%u resim_frames=%u max_depth=%u window_full=%u sync_waits=%u adv=%.2f",
                   rt.local_port + 1, s.connected, s.lost, s.polls, s.stalls, s.stall_ms, s.worst_stall_ms, s.ping_ms, s.sent,
-                  s.received, s.keepalives, s.rejected, s.remote_ack, s.desync, s.desync_frame);
+                  s.received, s.keepalives, s.rejected, s.remote_ack, s.desync, s.desync_frame,
+                  rt.session.config().rollback_frames, s.predicted, s.mispredicted, s.rollbacks, s.resim_frames, s.max_depth,
+                  s.full_stalls, s.sync_waits, s.frame_advantage);
+    if (rt.players > 2) {
+        // 4-player: per port ping / wrong guesses ("-" = this device), and who disagreed first on a desync.
+        size_t n = std::strlen(text);
+        n += std::snprintf(text + n, sizeof text - n, " players=%d ping_ms=", rt.players);
+        for (int port = 0; port < rt.players; ++port)
+            n += port == rt.local_port ? std::snprintf(text + n, sizeof text - n, "%s-", port ? "/" : "")
+                                       : std::snprintf(text + n, sizeof text - n, "%s%u", port ? "/" : "", s.peer_ping_ms[port]);
+        n += std::snprintf(text + n, sizeof text - n, " mispredicted_by_port=");
+        for (int port = 0; port < rt.players; ++port)
+            n += std::snprintf(text + n, sizeof text - n, "%s%u", port ? "/" : "", s.peer_mispredicted[port]);
+        if (s.desync) std::snprintf(text + n, sizeof text - n, " desync_player=%d", s.desync_player + 1);
+    }
     return text;
 }
 
@@ -656,6 +1127,7 @@ void MeleeNativeNetplayMenuEnter(void) { lobby.enter(); }
 void MeleeNativeNetplayMenuLeave(void) { lobby.leave(); }
 void MeleeNativeNetplayHost(void) { lobby.host(); }
 int MeleeNativeNetplayHosting(void) { return lobby.hosting(); }
+int MeleeNativeNetplayJoinedCount(void) { return lobby.joined(); }
 int MeleeNativeNetplayHostCount(void) { return static_cast<int>(lobby.hosts().size()); }
 const char* MeleeNativeNetplayHostLabel(int index) {
     const auto hosts = lobby.hosts();
@@ -665,6 +1137,7 @@ const char* MeleeNativeNetplayHostLabel(int index) {
     return host_labels_cache[index].c_str();
 }
 void MeleeNativeNetplayJoin(int index) { lobby.join(index); }
+
 const char* MeleeNativeNetplayMenuStatus(void) { menu_status_cache = lobby.status(); return menu_status_cache.c_str(); }
 const char* MeleeNativeNetplayLocalAddress(void) { local_address_cache = local_address(); return local_address_cache.c_str(); }
 
@@ -676,7 +1149,14 @@ void MeleeNativeNetplayMenuTick(void) {
     // MELEE_TEST_SEED), the same delay, the host's save on the guest, lockstep from the first poll.
     setenv("MELEE_ONLINE_ROLE", plan.host ? "host" : "join", 1);
     setenv("MELEE_ONLINE_PEER", plan.peer.c_str(), 1);
-    setenv("MELEE_ONLINE_PORT", plan.host ? "0" : "1", 1);
+    setenv("MELEE_ONLINE_PORT", std::to_string(plan.port).c_str(), 1);
+    if (plan.players > 2) {
+        setenv("MELEE_ONLINE_PLAYERS", std::to_string(plan.players).c_str(), 1);
+        setenv("MELEE_ONLINE_PEERS", plan.peers.c_str(), 1);
+    } else {
+        unsetenv("MELEE_ONLINE_PLAYERS");
+        unsetenv("MELEE_ONLINE_PEERS");
+    }
     setenv("MELEE_ONLINE_DELAY", std::to_string(plan.delay).c_str(), 1);
     setenv("MELEE_TEST_SEED", std::to_string(plan.seed).c_str(), 1);
     setenv("MELEE_DEBUG_OVERLAYS", plan.debug_overlays ? "1" : "0", 1);
@@ -694,8 +1174,7 @@ void MeleeNativeNetplayMenuTick(void) {
     OSResetSystem(0, 0, 0);
 }
 
-// Called by MeleeNativeQuit and the SIGTERM/SIGINT/SIGHUP handler (runtime_main.cpp): the other player
-// ends the session at once instead of after the stall timeout.
+// called by MeleeNativeQuit and the SIGTERM/SIGINT/SIGHUP handler (runtime_main.cpp).
 extern "C" void MeleeNativeNetplayByeOnExit(void) {
     if (rt.active && rt.opened && !relaunch_pending) rt.session.send_bye_on_exit();
 }
@@ -704,7 +1183,8 @@ extern "C" void MeleeNativeNetplayByeOnExit(void) {
 void MeleeNativeNetplayClearEnvironment(void) {
     if (relaunch_pending) return;
     if (rt.active && rt.opened) rt.session.send_bye();
-    for (const char* name : {"MELEE_ONLINE_ROLE", "MELEE_ONLINE_PEER", "MELEE_ONLINE_PORT", "MELEE_ONLINE_DELAY", "MELEE_ONLINE_AUTOPILOT", "AURORA_CARD_PATH_A"})
+    for (const char* name : {"MELEE_ONLINE_ROLE", "MELEE_ONLINE_PEER", "MELEE_ONLINE_PORT", "MELEE_ONLINE_DELAY", "MELEE_ONLINE_AUTOPILOT",
+                             "AURORA_CARD_PATH_A", "MELEE_ONLINE_PLAYERS", "MELEE_ONLINE_PEERS"})
         unsetenv(name);
     if (rt.active) for (const char* name : {"MELEE_TEST_SEED", "MELEE_DEBUG_OVERLAYS", "MELEE_DEBUG_LEVEL", "MELEE_DEBUG_MENU"}) unsetenv(name);
 }
@@ -727,7 +1207,10 @@ struct LobbyUi {
 void rebuild_lobby_rows() {
     ui.rows.clear();
     ui.row_action.clear();
-    ui.rows.push_back(lobby.hosting() ? "Hosting: waiting for a player at " + local_address() : "Host a match");
+    if (lobby.hosting() && lobby.joined() > 0)
+        ui.rows.push_back("Start the match: " + std::to_string(lobby.joined() + 1) + " players");
+    else
+        ui.rows.push_back(lobby.hosting() ? "Hosting: waiting for players at " + local_address() : "Host a match");
     ui.row_action.push_back(0);
     const auto hosts = lobby.hosts();
     for (size_t i = 0; i < hosts.size() && i < 4; ++i) {
@@ -755,6 +1238,7 @@ void MeleeNativeNetplayScene(int scene) {
     rt.scene = scene;
     if (ui.open && scene != kSceneCss && scene != -1) close_lobby(); // the screen went away
 }
+
 
 void MeleeNativeNetplayLobbyInput(void* pads) {
     if (rt.active) return; // in a session the CSS is the lobby already

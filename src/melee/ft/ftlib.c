@@ -530,11 +530,87 @@ bool ftLib_GetScreenPos(HSD_GObj* gobj, S32Vec2* x)
     return false;
 }
 
+#ifdef MELEE_NATIVE
+#include <stdio.h>
+#include <stdlib.h>
+/* Rollback: "fighter is off screen" (x221F_b0, with its screen position x2188)
+ * was only ever written by the fighter draw callback, and the
+ * offscreen-magnifier state built on it (ifmagnify.c) only by the HUD draw.
+ * Match logic reads both: Fighter_procAnim deals the 1% offscreen damage from
+ * the magnifier flag (with its RNG-drawing effects). So a frame that is re-run
+ * by rollback, or skipped by catch-up, left the flag from an older drawn
+ * frame, and a later frame took or missed that damage: the DL f3197 / PS f4120
+ * / YS f1760 splits between rollback and plain runs (proc trace: P2's
+ * Fighter_procAnim changed percent only in the plain run). Now logic computes
+ * both after every match frame from the same camera the draw uses, and the
+ * draws only read them, so drawn, skipped and re-run frames agree.
+ * MELEE_SCREEN_LOGIC_SYNC=0 = old draw-time behaviour. */
+int MeleeNativeScreenLogicSyncOn(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("MELEE_SCREEN_LOGIC_SYNC");
+        on = !(v != NULL && v[0] == '0');
+        fprintf(stderr, "[screen-logic-sync] %s\n", on ? "on" : "off");
+    }
+    return on;
+}
+
+/* The logic-time version of the draw's visibility update below, for the main
+ * camera. */
+static void native_screen_vis(Fighter* fp)
+{
+    HSD_GObj* camera_gobj = Camera_80030A50();
+    if (!fp->x2229_b3 && !fp->x2220_b7 && camera_gobj != NULL &&
+        camera_gobj->hsd_obj != NULL)
+    {
+        fp->x221F_b0 =
+            Camera_80030CD8(fp->x890_cameraBox, &fp->x2188) ? false : true;
+        return;
+    }
+    fp->x221F_b0 = false;
+}
+
+void MeleeNativeFighterScreenSync(void)
+{
+    HSD_GObj* gobj;
+    if (!MeleeNativeScreenLogicSyncOn() || HSD_GObjPLinkHead == NULL) {
+        return;
+    }
+    for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL;
+         gobj = gobj->next)
+    {
+        Fighter* fp = gobj->user_data;
+        if (fp != NULL && !fp->is_sleeping && fp->x890_cameraBox != NULL) {
+            native_screen_vis(fp);
+        }
+    }
+}
+#endif
+
 bool ftLib_UpdateScreenVisibility(HSD_GObj* gobj)
 {
     HSD_GObj* camera_gobj;
 
     Fighter* fp = GET_FIGHTER(gobj);
+#ifdef MELEE_NATIVE
+    if (MeleeNativeScreenLogicSyncOn()) {
+        /* Same answer as below, from the flag logic set this frame; nothing
+         * written. */
+        if (!fp->x2229_b3 && !fp->x2220_b7) {
+            camera_gobj = Camera_80030A50();
+            if (camera_gobj != NULL &&
+                GET_COBJ(camera_gobj) == HSD_CObjGetCurrent())
+            {
+                if (!fp->x221F_b0) {
+                    return true;
+                }
+                return Camera_80030CFC(fp->x890_cameraBox, 15) ? true : false;
+            }
+        }
+        return true;
+    }
+#endif
     if (!fp->x2229_b3 && !fp->x2220_b7) {
         camera_gobj = Camera_80030A50();
         if (camera_gobj != NULL) {

@@ -297,11 +297,21 @@ void ifMagnify_802FBBDC(HSD_GObj* gobj, intptr_t code)
     f32 mix2;
     f32 mix3;
     bool is_outside;
+#ifdef MELEE_NATIVE
+    int native_sync = 0;
+#endif
 
     magnify = &ifMagnify_804A1DE0;
-    for (i = 0; i < 6; i++) {
-        magnify->player[i].state.is_offscreen = 0;
+#ifdef MELEE_NATIVE
+    {
+        int MeleeNativeScreenLogicSyncOn(void);
+        native_sync = MeleeNativeScreenLogicSyncOn();
     }
+    if (!native_sync)
+#endif
+        for (i = 0; i < 6; i++) {
+            magnify->player[i].state.is_offscreen = 0;
+        }
 
     if (ifMagnify_IsHUDVisible()) {
         cobj = gobj->hsd_obj;
@@ -314,6 +324,14 @@ void ifMagnify_802FBBDC(HSD_GObj* gobj, intptr_t code)
         for (i = 0; i < 6; i++) {
             player = &magnify->player[i];
             fighter_gobj = Player_GetEntity(i);
+#ifdef MELEE_NATIVE
+            if (native_sync &&
+                (!player->state.is_offscreen || fighter_gobj == NULL))
+            {
+                continue; /* logic decided who is magnified
+                             (MeleeNativeMagnifySync) */
+            }
+#endif
             if (player->state.ignore_offscreen || fighter_gobj == NULL ||
                 !ftLib_IsOffscreen(fighter_gobj) ||
                 !ftLib_CanBeMagnified(fighter_gobj))
@@ -436,7 +454,10 @@ void ifMagnify_802FBBDC(HSD_GObj* gobj, intptr_t code)
             HSD_GObj_804D7814 = NULL;
             lb_800122C8(player->idesc, 0, 0, true);
             HSD_CObjEndCurrent();
-            player->state.is_offscreen = 1;
+#ifdef MELEE_NATIVE
+            if (!native_sync)
+#endif
+                player->state.is_offscreen = 1;
         }
 
         HSD_CObjSetOrtho(cobj, top, bottom, left, right);
@@ -635,3 +656,28 @@ bool ifMagnify_802FC998(s32 ply_slot)
 {
     return ifMagnify_804A1DE0.player[ply_slot].state.is_offscreen;
 }
+
+#ifdef MELEE_NATIVE
+/* Rollback: the magnifier's "is off screen" flag, which Fighter_procAnim reads
+ * for offscreen damage, set by logic after every match frame (the HUD draw
+ * above only reads it). Same rule as the draw used: HUD shown, not ignored,
+ * fighter off screen (ftlib.c, also synced in logic) and magnifiable. */
+void MeleeNativeMagnifySync(void)
+{
+    int MeleeNativeScreenLogicSyncOn(void);
+    int i;
+    bool visible;
+    if (!MeleeNativeScreenLogicSyncOn()) {
+        return;
+    }
+    visible = ifMagnify_IsHUDVisible();
+    for (i = 0; i < 6; i++) {
+        ifMagnifyPlayer* player = &ifMagnify_804A1DE0.player[i];
+        HSD_GObj* fighter_gobj = Player_GetEntity(i);
+        player->state.is_offscreen =
+            visible && !player->state.ignore_offscreen &&
+            fighter_gobj != NULL && ftLib_IsOffscreen(fighter_gobj) &&
+            ftLib_CanBeMagnified(fighter_gobj);
+    }
+}
+#endif

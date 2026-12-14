@@ -507,10 +507,142 @@ HSD_FObj* HSD_FObjAlloc(void)
     return new;
 }
 
+#ifdef MELEE_NATIVE
+#include <stdio.h>
+/* Rollback: the bytecode copies used to come from the host heap, outside the
+ * game state a rollback snapshot holds, so a restore brought back FObjs whose
+ * copies were already freed (double frees, heap corruption on the handheld).
+ * They now come from this arena, which is game data (it sits in the
+ * snapshotted bss with its free lists), so a restore puts copies and allocator
+ * back together. Power-of-two size classes, 16-byte header; the host heap is
+ * only a fallback when the arena is full. */
+#define FOBJ_ARENA_SIZE (4 * 1024 * 1024)
+#define FOBJ_ARENA_CLASSES 13 /* 16 B .. 64 KB */
+#define FOBJ_ARENA_MAGIC 0x46424131u
+typedef struct FObjArenaBlock {
+    u32 magic;
+    u32 cls;
+    struct FObjArenaBlock* next;
+} FObjArenaBlock;
+static u8* fobj_arena;
+static u32 fobj_arena_top;
+static FObjArenaBlock* fobj_arena_free[FOBJ_ARENA_CLASSES];
+static int fobj_arena_warned;
+
+void* MeleeNativeFObjArena(unsigned* used)
+{
+    *used = fobj_arena_top;
+    return fobj_arena;
+}
+static u32 fobj_arena_live; /* blocks handed out; at 0 the whole arena is free
+                               again */
+
+/* Take a free block of class cls, splitting a larger free block if that class
+ * is empty. */
+static FObjArenaBlock* fobj_arena_take(u32 cls)
+{
+    u32 c = cls;
+    FObjArenaBlock* b;
+    while (c < FOBJ_ARENA_CLASSES && fobj_arena_free[c] == NULL) {
+        c++;
+    }
+    if (c >= FOBJ_ARENA_CLASSES) {
+        return NULL;
+    }
+    b = fobj_arena_free[c];
+    fobj_arena_free[c] = b->next;
+    while (c > cls) { /* give the upper half back one class down */
+        FObjArenaBlock* half;
+        c--;
+        half = (FObjArenaBlock*) ((u8*) b + (16u << c));
+        half->magic = 0;
+        half->cls = c;
+        half->next = fobj_arena_free[c];
+        fobj_arena_free[c] = half;
+    }
+    return b;
+}
+
+static void* fobj_arena_alloc(u32 length)
+{
+    u32 cls = 0;
+    u32 need = length + 16;
+    while (cls < FOBJ_ARENA_CLASSES && (16u << cls) < need) {
+        cls++;
+    }
+    if (cls < FOBJ_ARENA_CLASSES) {
+        FObjArenaBlock* b = NULL;
+        if (fobj_arena == NULL) {
+            fobj_arena = calloc(
+                1, FOBJ_ARENA_SIZE); /* lazily touched; most of it never is */
+            HSD_ASSERT(0, fobj_arena != NULL);
+        }
+        if (fobj_arena_live == 0) { /* nothing live: start over (no
+                                       fragmentation carried between scenes) */
+            int i;
+            fobj_arena_top = 0;
+            for (i = 0; i < FOBJ_ARENA_CLASSES; i++) {
+                fobj_arena_free[i] = NULL;
+            }
+        }
+        if (fobj_arena_free[cls] != NULL) {
+            b = fobj_arena_free[cls];
+            fobj_arena_free[cls] = b->next;
+        } else if (fobj_arena_top + (16u << cls) <= FOBJ_ARENA_SIZE) {
+            b = (FObjArenaBlock*) (fobj_arena + fobj_arena_top);
+            fobj_arena_top += 16u << cls;
+        } else {
+            b = fobj_arena_take(cls);
+        }
+        if (b != NULL) {
+            fobj_arena_live++;
+            b->magic = FOBJ_ARENA_MAGIC;
+            b->cls = cls;
+            b->next = NULL;
+            return (u8*) b + 16;
+        }
+    }
+    if (!fobj_arena_warned) {
+        fobj_arena_warned = 1;
+        fprintf(stderr,
+                "[fobj-arena] full (%u bytes used), host heap fallback: "
+                "rollback unsafe\n",
+                fobj_arena_top);
+    }
+    return malloc(length);
+}
+
+unsigned MeleeNativeFObjArenaUsed(void)
+{
+    return fobj_arena_top;
+}
+
+static void fobj_arena_free_ptr(void* p)
+{
+    u8* q = p;
+    FObjArenaBlock* b;
+    if (q == NULL) {
+        return;
+    }
+    if (fobj_arena == NULL || q < fobj_arena ||
+        q >= fobj_arena + FOBJ_ARENA_SIZE)
+    {
+        free(p);
+        return;
+    }
+    b = (FObjArenaBlock*) (q - 16);
+    HSD_ASSERT(0, b->magic == FOBJ_ARENA_MAGIC && b->cls < FOBJ_ARENA_CLASSES);
+    b->magic = 0;
+    fobj_arena_live--;
+    b->next = fobj_arena_free[b->cls];
+    fobj_arena_free[b->cls] = b;
+}
+#endif
+
 void HSD_FObjFree(HSD_FObj* fobj)
 {
 #ifdef MELEE_NATIVE
-    free(fobj->ad_head);
+    fobj_arena_free_ptr(fobj->ad_head);
 #endif
     HSD_ObjFree(HSD_FObjGetAllocData(), fobj);
 }
@@ -521,7 +653,7 @@ void HSD_FObjFree(HSD_FObj* fobj)
 void HSD_FObjCopyBytecode(HSD_FObj* fobj, const u8* data, u32 length)
 {
     fobj->length = length;
-    fobj->ad_head = length ? malloc(length) : NULL;
+    fobj->ad_head = length ? fobj_arena_alloc(length) : NULL;
     HSD_ASSERT(0, !length || fobj->ad_head);
     if (length) memcpy(fobj->ad_head, data, length);
 }

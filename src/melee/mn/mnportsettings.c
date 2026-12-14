@@ -167,6 +167,7 @@ static struct PortRow online_rows[MAX_ROWS];
 static int online_row_count;
 
 int MeleeNativeNetplayHosting(void);
+int MeleeNativeNetplayJoinedCount(void);
 int MeleeNativeNetplayHostCount(void);
 const char* MeleeNativeNetplayHostLabel(int index);
 const char* MeleeNativeNetplayMenuStatus(void);
@@ -184,7 +185,12 @@ static void build_online_rows(void)
     if (hosts > 2) {
         hosts = 2;
     }
-    if (MeleeNativeNetplayHosting()) {
+    if (MeleeNativeNetplayHosting() && MeleeNativeNetplayJoinedCount() > 0) {
+        /* 3-4 players: the host starts with however many joined (A on this row
+         * again). */
+        snprintf(online_host_value, sizeof(online_host_value),
+                 "A: start %d players", MeleeNativeNetplayJoinedCount() + 1);
+    } else if (MeleeNativeNetplayHosting()) {
         strncpy(online_host_value, MeleeNativeNetplayLocalAddress(),
                 sizeof(online_host_value) - 1);
     } else {

@@ -140,6 +140,31 @@ static void unlink_alarm(OSAlarm* alarm) {
     if (*cursor) *cursor = alarm->next;
     alarm->next = alarm->prev = NULL;
 }
+static OSTime alarm_now(void);
+/* Rollback: the alarm list's head lives here, but the OSAlarm structs (and their next links) are game
+ * data a snapshot restores. Restoring only the structs could cut the pad alarm out of the list, so the
+ * game waited forever for a pad poll. The list is saved with each snapshot and put back with it;
+ * periodic alarms keep firing from now on, not from the snapshot's time. */
+unsigned MeleeNativeAlarmSave(OSAlarm** ptrs, OSAlarm* copies, unsigned cap) {
+    int enabled = OSDisableInterrupts();
+    unsigned n = 0;
+    for (OSAlarm* p = alarms; p && n < cap; p = p->next, ++n) { ptrs[n] = p; copies[n] = *p; }
+    OSRestoreInterrupts(enabled);
+    return n;
+}
+void MeleeNativeAlarmRestore(OSAlarm* const* ptrs, const OSAlarm* copies, unsigned n) {
+    int enabled = OSDisableInterrupts();
+    OSTime now = alarm_now();
+    alarms = n ? ptrs[0] : NULL;
+    for (unsigned i = 0; i < n; ++i) {
+        OSAlarm* a = ptrs[i];
+        *a = copies[i];
+        a->next = i + 1 < n ? ptrs[i + 1] : NULL;
+        if (a->period > 0 && a->fire < now)
+            a->fire = a->start >= now ? a->start : a->start + ((now - a->start) / a->period + 1) * a->period;
+    }
+    OSRestoreInterrupts(enabled);
+}
 void OSInitAlarm(void) { pthread_once(&lock_once, initialize_lock); }
 void OSCreateAlarm(OSAlarm* alarm) {
     int enabled = OSDisableInterrupts(); unlink_alarm(alarm);
@@ -151,6 +176,7 @@ void OSCancelAlarm(OSAlarm* alarm) {
 }
 /* Alarm clock. MELEE_TEST_SPEED=<2..16> (test runs, see vi_runtime.cpp) makes it run that many times
  * faster: the game's pad polls, one per logic frame, come from a 60 Hz alarm. */
+static OSTime alarm_lag; /* see MeleeNativeAlarmHoldFrame */
 static OSTime alarm_now(void) {
     static int speed;
     if (!speed) {
@@ -159,7 +185,16 @@ static OSTime alarm_now(void) {
         if (speed < 1) speed = 1;
         if (speed > 16) speed = 16;
     }
-    return OSGetTime() * speed;
+    return OSGetTime() * speed - alarm_lag;
+}
+/* Online time sync: the game's pad polls come from a 60 Hz periodic alarm on this clock, and a late pump
+ * delivers every elapsed period. Delaying the VI wait alone doesn't lose a frame: the next pump queues two
+ * polls and both run. A hold therefore slows the alarm clock itself by one frame, host-side (a snapshot
+ * restore can't undo it). */
+void MeleeNativeAlarmHoldFrame(void) {
+    int enabled = OSDisableInterrupts();
+    alarm_lag += (OSTime) OSSecondsToTicks(1.0F / 60);
+    OSRestoreInterrupts(enabled);
 }
 void OSSetAlarm(OSAlarm* alarm, OSTime delay, OSAlarmHandler handler) {
     int enabled = OSDisableInterrupts(); unlink_alarm(alarm);
