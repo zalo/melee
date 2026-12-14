@@ -388,7 +388,7 @@ foreach(target melee_native melee_boot_probe)
   endif()
   target_sources(${target} PRIVATE render_check.cpp)
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${MELEE_AURORA_DIR}/lib")
-  target_sources(${target} PRIVATE audio_host.cpp movie_host.cpp dvd_bridge.cpp card_bridge.cpp keyboard_input.cpp rollback.cpp archive_runtime.cpp asset_archive.cpp $<TARGET_OBJECTS:melee_audio_runtime>)
+  target_sources(${target} PRIVATE audio_host.cpp movie_host.cpp dvd_bridge.cpp card_bridge.cpp keyboard_input.cpp controls_profile.cpp rollback.cpp archive_runtime.cpp asset_archive.cpp $<TARGET_OBJECTS:melee_audio_runtime>)
   # Native-to-native online play (lockstep session, LAN discovery, handshake).
   target_sources(${target} PRIVATE netplay.cpp netplay_session.cpp)
   target_link_libraries(${target} PRIVATE SDL3::SDL3)

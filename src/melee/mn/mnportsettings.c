@@ -4,6 +4,8 @@
 /// screen definition and a new option is one more entry.
 #include "mnportsettings.h"
 
+#include "mnonline.h"
+
 #ifdef MELEE_NATIVE
 
 #include "inlines.h"
@@ -536,6 +538,15 @@ static void think(HSD_GObj* gobj)
             rebuild(data);
             break;
         case PortRow_Action:
+            if ((events & (MenuInput_Confirm | MenuInput_AButton)) &&
+                row->action == Act_OpenOnline && mnOnline_Enabled())
+            {
+                // MELEE_LOBBY_STYLE=melee: the lobby as a real menu page
+                // (mnonline.c).
+                MeleeNativeSettingsSave();
+                mnOnline_Open(1);
+                return;
+            }
             if (events & (MenuInput_Confirm | MenuInput_AButton)) {
                 u8 page = data->page;
                 sfxForward();

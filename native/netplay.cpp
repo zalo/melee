@@ -1138,6 +1138,25 @@ const char* MeleeNativeNetplayHostLabel(int index) {
 }
 void MeleeNativeNetplayJoin(int index) { lobby.join(index); }
 
+// ---- Lobby page (src/melee/mn/mnonline.c, MELEE_LOBBY_STYLE=melee) ----------------------------------
+static std::string seat_cache[4], host_name_cache;
+const char* MeleeNativeNetplayHostName(int index) {
+    const auto hosts = lobby.hosts();
+    host_name_cache = index >= 0 && index < static_cast<int>(hosts.size()) ? hosts[index].name : std::string();
+    return host_name_cache.c_str();
+}
+const char* MeleeNativeNetplaySeatName(int seat) {
+    if (seat < 0 || seat > 3) return "";
+    const auto seats = lobby.seats();
+    seat_cache[seat] = seat < static_cast<int>(seats.size()) ? seats[seat] : std::string();
+    if (seat == 0 && seat_cache[0].empty()) seat_cache[0] = device_name();
+    return seat_cache[seat].c_str();
+}
+int MeleeNativeNetplayGuestWaiting(void) { return lobby.guest_waiting(); }
+void MeleeNativeNetplayStopHosting(void) { lobby.stop_hosting(); }
+// Leaving a host's lobby as a guest: stop the lobby thread (closing the connection tells the host),
+// then keep looking for hosts.
+void MeleeNativeNetplayGuestLeave(void) { lobby.leave(); lobby.enter(); }
 const char* MeleeNativeNetplayMenuStatus(void) { menu_status_cache = lobby.status(); return menu_status_cache.c_str(); }
 const char* MeleeNativeNetplayLocalAddress(void) { local_address_cache = local_address(); return local_address_cache.c_str(); }
 
@@ -1239,12 +1258,35 @@ void MeleeNativeNetplayScene(int scene) {
     if (ui.open && scene != kSceneCss && scene != -1) close_lobby(); // the screen went away
 }
 
+// Lobby page (MELEE_LOBBY_STYLE=melee): the lobby is a page of Melee's own main menu
+// (src/melee/mn/mnonline.c). On the character select screen, Z or Select (released without Start;
+// Select+Start quits) asks the screen to go there; the ImGui overlay is not used.
+static bool lobby_style_melee() {
+    static const bool on = std::strcmp(env_or("MELEE_LOBBY_STYLE", ""), "melee") == 0;
+    return on;
+}
+static std::atomic_bool css_lobby_request{false};
+extern "C" int MeleeNativeSelectState(void) __attribute__((weak));
+int MeleeNativeNetplayCssLobbyRequest(void) { return css_lobby_request.exchange(false) ? 1 : 0; }
 
 void MeleeNativeNetplayLobbyInput(void* pads) {
     if (rt.active) return; // in a session the CSS is the lobby already
     netplay::Pad* p = static_cast<netplay::Pad*>(pads);
     const uint16_t buttons = p[0].button;
     const uint16_t pressed = buttons & static_cast<uint16_t>(~ui.prev_buttons);
+    if (lobby_style_melee()) {
+        static bool select_held = false, start_seen = false;
+        const int state = MeleeNativeSelectState ? MeleeNativeSelectState() : 0;
+        bool select_released = false;
+        if (state & 1) { select_held = true; if (state & 2) start_seen = true; }
+        else if (select_held) { select_released = !start_seen; select_held = false; start_seen = false; }
+        ui.prev_buttons = buttons;
+        if (rt.scene == kSceneCss && ((pressed & kPadZ) || select_released)) {
+            css_lobby_request = true;
+            logf("lobby page requested from the character select screen");
+        }
+        return;
+    }
     const int8_t y = p[0].stick_y;
     const bool up = (pressed & kPadUp) || (y > 60 && ui.prev_stick_y <= 60);
     const bool down = (pressed & kPadDown) || (y < -60 && ui.prev_stick_y >= -60);

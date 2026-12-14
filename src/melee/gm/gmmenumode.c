@@ -1,3 +1,6 @@
+#ifdef MELEE_NATIVE
+#include <melee/mn/mnonline.h>
+#endif
 #include <melee/lb/forward.h>
 
 #include "gm_1A3F.h"
@@ -100,6 +103,15 @@ void onEnter(GameModeState* scene)
         return;
     }
     data->load_assets = 1;
+#ifdef MELEE_NATIVE
+    // Select or Z on the character select screen opened the
+    // online lobby (MELEE_LOBBY_STYLE=melee), a page of this menu.
+    if (mnOnline_TakeSceneRequest()) {
+        data->menu_kind = MENU_KIND_ONLINE;
+        data->hovered_selection = 0;
+        return;
+    }
+#endif
     previous_mode = gm_GetPreviousGameMode();
     if (previous_mode == GM_CHALLENGER_APPROACH) {
         previous_mode = gm_801737D8();

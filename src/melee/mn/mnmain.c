@@ -52,8 +52,20 @@
 #include <sysdolphin/baselib/memory.h>
 #include <sysdolphin/baselib/mobj.h>
 #ifdef MELEE_NATIVE
+#include "mnonline.h"
 #include "mnportsettings.h"
 #include <melee/lb/lb_00B0.h>
+#endif
+
+#ifdef MELEE_NATIVE
+// One more page kind, the online lobby (mnonline.c). Its bars all
+// show the blank label texture; mnonline.c writes the words over them.
+#define MN_KIND_TABLE_SIZE 0x23
+#define MN_LABEL_FRAME(kind, frame)                                           \
+    ((kind) == MENU_KIND_ONLINE ? mnOnline_LabelFrame() : (frame))
+#else
+#define MN_KIND_TABLE_SIZE 0x22
+#define MN_LABEL_FRAME(kind, frame) (frame)
 #endif
 
 /* 22C068 */ static void mn_8022C068(HSD_LObj*, int, int);
@@ -103,7 +115,7 @@ static u16 mn_803EAE68[] = {
 static u16 mn_803EAE7C[] = {
     0x2, 0x3, 0x4, 0x9, 0xB, 0xC, 0xD, 0x0,
 };
-static AnimLoopSettings mn_803EAE8C[0x22][3] = {
+static AnimLoopSettings mn_803EAE8C[MN_KIND_TABLE_SIZE][3] = {
     {
         { 0, 99, 0 },
         { 0, 0, 0 },
@@ -274,6 +286,15 @@ static AnimLoopSettings mn_803EAE8C[0x22][3] = {
         { 5850, 5899, 5870 },
         { 5900, 5999, 5920 },
     },
+#ifdef MELEE_NATIVE
+    // MENU_KIND_ONLINE: the VS. Mode panel (header, orange frame, its enter
+    // and leave animations).
+    {
+        { 400, 449, 400 },
+        { 450, 499, 450 },
+        { 500, 599, 500 },
+    },
+#endif
 };
 
 static AnimLoopSettings mn_803EB354 = { 0, 799, 0 };
@@ -380,7 +401,17 @@ static GXColor mn_804D4B60 = { 0x9B, 0x41, 0xFF, 0xFF };
 
 GXColor mn_804D4B64 = { 0xFF, 0xC8, 0x00, 0xFF };
 
-MenuKindData mn_803EB6B0[0x22] = {
+#ifdef MELEE_NATIVE
+/// MENU_KIND_ONLINE's NEXT SCREEN preview: the frames of Options' hidden
+/// fourth slot, whose list text is blank (mnonline.c hides its picture and
+/// puts the players there).
+static AnimLoopSettings mn_OnlinePreview[MN_ONLINE_MAX_ROWS] = {
+    { 1450, 1499, 1470 }, { 1450, 1499, 1470 }, { 1450, 1499, 1470 },
+    { 1450, 1499, 1470 }, { 1450, 1499, 1470 }, { 1450, 1499, 1470 },
+};
+#endif
+
+MenuKindData mn_803EB6B0[MN_KIND_TABLE_SIZE] = {
     {
         mn_803EB3FC,
         0,
@@ -619,6 +650,15 @@ MenuKindData mn_803EB6B0[0x22] = {
         0x01,
         NULL,
     },
+#ifdef MELEE_NATIVE
+    {
+        mn_OnlinePreview,
+        86, ///< blank bar label (mnOnline_LabelFrame)
+        NULL,
+        0x01, ///< set to the row count when the page opens
+        mnOnline_Think,
+    },
+#endif
 };
 
 u8 mn_802295AC(void)
@@ -779,6 +819,10 @@ static void mn_80229A7C(MainMenuData* data, MenuKind menu_kind, int selection)
     }
     sis_idx = mn_803EB6B0[menu_kind].description_indices;
 #ifdef MELEE_NATIVE
+    if (menu_kind == MENU_KIND_ONLINE) {
+        data->description = mnOnline_MakeDescription(mn_804D6BB4);
+        return;
+    }
     if (menu_kind == MENU_KIND_SETTINGS && selection == SEL_SETTINGS_3) {
         // The port's slot has no SIS string on the disc: print our own.
         text = HSD_SisLib_803A6754(0, mn_804D6BB4);
@@ -1012,7 +1056,9 @@ void mn_80229F60(HSD_GObj* gp, HSD_JObj* root, MainMenuSelection selection)
     HSD_JObjReqAnimAll(jobj, 1.0F);
     HSD_JObjAnimAll(jobj);
     HSD_JObjReqAnim(jobj,
-                    mn_803EB6B0[flow->cur_menu].start_frame + selection * 2);
+                    MN_LABEL_FRAME(flow->cur_menu,
+                                   mn_803EB6B0[flow->cur_menu].start_frame +
+                                       selection * 2));
     mn_8022F3D8(jobj, 0xC, TOBJ_MASK);
     mn_8022F3D8(jobj, 0xD, TOBJ_MASK);
     mn_8022F3D8(jobj, 0xE, TOBJ_MASK);
@@ -1066,7 +1112,9 @@ void mn_8022A440(HSD_GObj* gp, HSD_JObj* root, MainMenuSelection selection)
     HSD_JObjReqAnimAll(r29, 0.0F);
     HSD_JObjAnimAll(r29);
     HSD_JObjReqAnim(r29,
-                    mn_803EB6B0[flow->cur_menu].start_frame + selection * 2);
+                    MN_LABEL_FRAME(flow->cur_menu,
+                                   mn_803EB6B0[flow->cur_menu].start_frame +
+                                       selection * 2));
     mn_8022F3D8(r29, 0xC, TOBJ_MASK);
     mn_8022F3D8(r29, 0xD, TOBJ_MASK);
     mn_8022F3D8(r29, 0xE, TOBJ_MASK);
@@ -1260,11 +1308,17 @@ void fn_8022AF10(HSD_GObj* gp)
         switch (data->state) {
         case MENU_STATE_EXIT_FROM:
         case MENU_STATE_ENTER_FROM:
+#ifdef MELEE_NATIVE
+            mnOnline_Release(gp);
+#endif
             HSD_GObjFree(gp);
             return;
         }
     }
     HSD_JObjAnim(jobj);
+#ifdef MELEE_NATIVE
+    mnOnline_Follow(gp);
+#endif
 }
 
 /// @brief main menu think func that handles the updating
@@ -1358,6 +1412,9 @@ void fn_8022AFEC(HSD_GObj* gp)
                 break;
             case MENU_STATE_EXIT_FROM:
             case MENU_STATE_ENTER_FROM:
+#ifdef MELEE_NATIVE
+                mnOnline_Release(gp);
+#endif
                 HSD_GObjFree(gp);
                 return;
             }
@@ -1452,6 +1509,9 @@ void fn_8022AFEC(HSD_GObj* gp)
     if ((u8) selection_changed != false) {
         data->hovered_selection = mn_804A04F0.hovered_selection;
     }
+#ifdef MELEE_NATIVE
+    mnOnline_Follow(gp);
+#endif
 }
 
 /// @brief frame offset of a selection's cursor animation
@@ -1567,9 +1627,11 @@ HSD_GObj* mn_8022B3A0(u8 state)
             jobj.value = cursor_parts[1];
             HSD_JObjReqAnimAll(jobj.value, i == hovered_selection);
             HSD_JObjAnimAll(jobj.value);
-            HSD_JObjReqAnim(jobj.value,
-                            mn_803EB6B0[mn_804A04F0.cur_menu].start_frame +
-                                GetSelectionFrameOffset(i));
+            HSD_JObjReqAnim(
+                jobj.value,
+                MN_LABEL_FRAME(mn_804A04F0.cur_menu,
+                               mn_803EB6B0[mn_804A04F0.cur_menu].start_frame +
+                                   GetSelectionFrameOffset(i)));
             mn_8022F3D8(jobj.value, 0xC, TOBJ_MASK);
             mn_8022F3D8(jobj.value, 0xD, TOBJ_MASK);
             mn_8022F3D8(jobj.value, 0xE, TOBJ_MASK);
@@ -1619,6 +1681,9 @@ HSD_GObj* mn_8022B3A0(u8 state)
     HSD_JObjAnimAll(hover_jobj);
 
     mn_80229A7C(user_data, user_data->menu_kind, user_data->hovered_selection);
+#ifdef MELEE_NATIVE
+    mnOnline_NoteBars(gobj);
+#endif
     return gobj;
 }
 
@@ -1816,6 +1881,9 @@ int mn_8022C010(int menu_kind, int selection)
     case MENU_KIND_MULTI_VS:
         return 0;
     case MENU_KIND_VS:
+#ifdef MELEE_NATIVE
+    case MENU_KIND_ONLINE:
+#endif
     case MENU_KIND_11:
     case MENU_KIND_SPECIAL:
     case MENU_KIND_RULES:
@@ -2002,6 +2070,11 @@ void mn_8022C4F4(HSD_GObj* gp)
     MenuExitData* data;
     void (*temp_r28)(HSD_GObj*);
     u32 buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
 
     PAD_STACK(8);
 
@@ -2116,6 +2189,11 @@ void mn_8022C7CC(HSD_GObj* gp)
         mn_803EB6B0[MENU_KIND_STADIUM].selection_count & 0xFF;
     void (*temp_r28)(HSD_GObj*);
     u32 buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     PAD_STACK(8);
 
     mn_804A04F0.buttons = buttons;
@@ -2175,6 +2253,11 @@ void mn_8022CA54(HSD_GObj* gp)
     PAD_STACK(8);
 
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804D6BC8.cooldown = 5;
@@ -2242,6 +2325,11 @@ void mn_8022CC28(HSD_GObj* gp)
     PAD_STACK(8);
 
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804D6BC8.cooldown = 5;
@@ -2320,6 +2408,11 @@ void mn_8022CE6C(HSD_GObj* gp)
     PAD_STACK(8);
 
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804A04F0.entering_menu = 1;
@@ -2414,6 +2507,11 @@ void mn_8022D104(HSD_GObj* gp)
 
     selection_count = mn_803EB6B0[MENU_KIND_SETTINGS].selection_count & 0xFF;
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804D6BC8.cooldown = 5;
@@ -2500,6 +2598,11 @@ void mn_8022D34C(HSD_GObj* gp)
     PAD_STACK(8);
 
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804D6BC8.cooldown = 5;
@@ -2577,6 +2680,11 @@ void mn_8022D594(HSD_GObj* gp)
     PAD_STACK(8);
 
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804D6BC8.cooldown = 5;
@@ -2666,6 +2774,11 @@ void mn_8022D7F4(HSD_GObj* gp)
 
     selection_count = mn_803EB6B0[MENU_KIND_1P].selection_count & 0xFF;
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mn_804A04F0.buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804A04F0.entering_menu = 1;
@@ -2768,6 +2881,11 @@ void mn_8022DB10(HSD_GObj* gp)
 
     selection_count = mn_803EB6B0[MENU_KIND_MAIN].selection_count & 0xFF;
     buttons = mn_80229624(4);
+#ifdef MELEE_NATIVE
+    if (mnOnline_CheckSelect(gp)) {
+        return;
+    }
+#endif
     mf->buttons = buttons;
     if (buttons & MenuInput_Confirm) {
         mn_804D6BC8.cooldown = 5;
@@ -2878,6 +2996,11 @@ void mnMain_Scene_OnEnter(void* user_data)
     mn_804A04F0.buttons = 0;
     hovered_selection = &mn_804A04F0.hovered_selection;
     menu_kind = data->menu_kind;
+#ifdef MELEE_NATIVE
+    if (menu_kind == MENU_KIND_ONLINE) {
+        mnOnline_EnterFromScene();
+    }
+#endif
     mn_804A04F0.cur_menu = menu_kind;
     mn_804A04F0.prev_menu = menu_kind;
     *hovered_selection = data->hovered_selection;
