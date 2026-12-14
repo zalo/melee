@@ -48,6 +48,34 @@ int main(void) {
     now=130; MeleeNativePumpAlarms(); CHECK(ticks==4);
     now=1000; MeleeNativePumpAlarms(); CHECK(ticks==8);
     OSCancelAlarm(&ticker);
+    // Pad-poll phase lock: a 1/60 s alarm in phase with jittery retrace wakes gives 0 or 2 polls per wake
+    // without the lock; with it, after the first move, exactly one per wake.
+    {
+        const OSTime P = OSSecondsToTicks(1.0F / 60), jitter_max = P / 10;  /* +-1.7 ms wake jitter */
+        const long long Pns = 16666667;
+        int bad_unlocked = 0, bad_locked = 0;
+        for (int locked = 0; locked < 2; ++locked) {
+            static OSAlarm pad; ticks = 0; OSCreateAlarm(&pad);
+            now = 1000 * P; OSSetPeriodicAlarm(&pad, now + P, P, tick);  /* fires exactly on the wakes */
+            unsigned seed = 12345;
+            for (int k = 1; k <= 3000; ++k) {
+                seed = seed * 1103515245u + 12345u;
+                OSTime j = (OSTime) ((seed >> 8) % (unsigned) (2 * jitter_max + 1)) - jitter_max;
+                now = 1000 * P + k * P + j;
+                int before = ticks; MeleeNativePumpAlarms();
+                if (locked) MeleeNativeLockPollPhase(Pns - (long long) ((double) j * 1e9 / OS_TIMER_CLOCK));
+                int got = ticks - before;
+                if (k > 2 && got != 1) { if (locked) ++bad_locked; else ++bad_unlocked; }
+            }
+            OSCancelAlarm(&pad);
+        }
+        CHECK(bad_unlocked > 100 && bad_locked == 0);
+        // Non-60 Hz periodic alarms are never moved.
+        static OSAlarm slow; OSCreateAlarm(&slow); now = 5000 * P;
+        OSSetPeriodicAlarm(&slow, now + 10, P * 2, tick);
+        CHECK(MeleeNativeLockPollPhase(10) == 0);
+        OSCancelAlarm(&slow);
+    }
     OSThread thread;
     int marker = 42;
     CHECK(OSCreateThread(&thread, worker, &marker, NULL, 0, 16, 0));
@@ -64,5 +92,5 @@ int main(void) {
     MeleeNativeConfigureOS(directory, NULL); OSSetSoundMode(0); OSSetProgressiveMode(1);
     MeleeNativeConfigureOS(directory, NULL); CHECK(OSGetSoundMode()==0 && OSGetProgressiveMode()==1);
     char path[256]; snprintf(path,sizeof(path),"%s/console-settings.txt",directory); unlink(path); rmdir(directory);
-    puts("PASS: nested interrupts, alarm ordering/cancellation, native clock constants, FPU rounding, settings IO");
+    puts("PASS: nested interrupts, alarm ordering/cancellation, pad-poll phase lock, native clock constants, FPU rounding, settings IO");
 }

@@ -101,6 +101,8 @@ unsigned start_hold_waits; // [perf]: waits held this window
 unsigned catchup_retraces;   // extra retraces delivered by catch-up in the current measurement window
 unsigned dropped_periods;    // missed periods beyond the cap (the game ran slower than real time)
 unsigned last_logic_frames;  // melee_native_logic_frames at the last [perf] line
+unsigned xfb_late, xfb_stuck; // latch guard (VIWaitForRetrace): XFB copy still awaiting draw-done at a retrace
+unsigned poll_locks;         // pad-alarm phase moves (MeleeNativeLockPollPhase)
 // Critical-path breakdown for the [perf] line: MELEE_FLIP_PROFILE (with Aurora's render statistics) or
 // MELEE_VI_TIMING (game-thread timers only, cheap enough for the RG351P).
 const bool breakdown = [] {
@@ -177,6 +179,8 @@ void MeleeNativePumpArq(void);
 void MeleeNativeSampleKeyboard(void);
 void MeleeNativeKeyboardEvent(const SDL_Event*);
 void GXWaitDrawDone(void);
+void AuroraGXSync(void);
+int MeleeNativeXfbAwaitingDrawDone(void);
 u32 VIGetRetraceCount(void) { return retraces; }
 u32 VIGetNextField(void) { return 0; } // Native presentation is progressive.
 u32 VIGetDTVStatus(void) { return 1; }
@@ -269,14 +273,15 @@ void VIWaitForRetrace(void) {
             last_logic_frames = melee_native_logic_frames;
             std::fprintf(stderr, "[perf] presented_fps=%.2f game_render_fps=%.2f logic_fps=%.2f frames=%u seconds=%.3f held_retraces=%u "
                                  "catchup_retraces=%u dropped_periods=%u rss_mb=%u pipelines=%llu live_pipelines=%llu evicted_pipelines=%llu "
-                                 "start_hold=%u target_hz=60%s\n",
+                                 "xfb_late=%u xfb_stuck=%u poll_locks=%u start_hold=%u target_hz=60%s\n",
                          measured_frames / seconds, measured_game_frames / seconds, logic_frames / seconds, measured_frames, seconds,
                          held_retraces, catchup_retraces, dropped_periods, melee_native_rss_mb(),
                          (unsigned long long) aurora_render_stats_created_pipelines(),
                          (unsigned long long) aurora_render_stats_live_pipelines(),
-                         (unsigned long long) aurora_render_stats_evicted_pipelines(), start_hold_waits,
+                         (unsigned long long) aurora_render_stats_evicted_pipelines(),
+                         xfb_late, xfb_stuck, poll_locks, start_hold_waits,
                          driver_workaround ? " driver_workaround=per-draw-barrier" : "");
-            catchup_retraces = dropped_periods = start_hold_waits = 0;
+            catchup_retraces = dropped_periods = xfb_late = xfb_stuck = poll_locks = start_hold_waits = 0;
             if (const char* netplay = MeleeNativeNetplayStatsLine()) std::fprintf(stderr, "%s\n", netplay);
             if (breakdown) {
                 // Per presented frame, game-thread wall time: outside VI (simulation + GX recording),
@@ -339,6 +344,9 @@ void VIWaitForRetrace(void) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     if (breakdown) sum_begin_ms += ms(Clock::now() - woke);
+    // Keep the pad-poll alarm's phase away from the retrace wake (see MeleeNativeLockPollPhase).
+    poll_locks += MeleeNativeLockPollPhase(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        next_retrace + frame_period - Clock::now()).count());
     MeleeNativeSampleKeyboard();
     // Melee has two XFBs, and an XFB only becomes NEXT when Aurora's FIFO thread reaches the frame's
     // draw-done token. If that lands after this retrace, the game waits a whole tick for a free XFB, runs
@@ -346,6 +354,19 @@ void VIWaitForRetrace(void) {
     // Letting the translator finish the last frame before the retrace keeps the phase at 60 Hz.
     static const bool wait_draw_done = [] { const char* v = std::getenv("MELEE_VI_DRAWDONE_WAIT"); return !v || v[0] != '0'; }();
     if (wait_draw_done) GXWaitDrawDone();
+    // Latch guard: handheld runs showed ~70 s stretches at 33 fps presented with logic at 60 and every other
+    // retrace held: the last copied XFB was still waiting for its draw-done when the retrace ran, so the XFBs
+    // never rotated in time. If that is the case here, drain the GX FIFO (runs the draw-done callback) before the
+    // retrace. MELEE_VI_XFB_SYNC=0 turns it off; xfb_late / xfb_stuck in the [perf] line count how often it fired /
+    // did not help.
+    static const bool xfb_sync = [] { const char* v = std::getenv("MELEE_VI_XFB_SYNC"); return !v || v[0] != '0'; }();
+    if (MeleeNativeXfbAwaitingDrawDone()) {
+        ++xfb_late;
+        if (xfb_sync) {
+            AuroraGXSync();
+            if (MeleeNativeXfbAwaitingDrawDone()) ++xfb_stuck;
+        }
+    }
     // One retrace normally; several when catching up. HSD's own pre/post callbacks only rotate the
     // XFBs when a new frame is pending, so the extra ones just poll the pads (lb_0195.c) into the
     // queue the scene loop drains.
