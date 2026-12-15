@@ -33,6 +33,9 @@ typedef struct MeleeNativeSettings {
     /* 1 applies the Universal Controller Fix 0.84 stick rules to pad-controlled fighters
      * (see melee_ucf.h). Changes gameplay; ignored during online play. */
     int ucf;
+    /* The online lobby's "Frame rate" row, 60 / 45 / 30. The host's value is sent to
+     * every player at the start and applied to the match picture only (game logic stays at 60). */
+    int online_frame_rate;
 } MeleeNativeSettings;
 
 extern MeleeNativeSettings MeleeNativeSettingsData;

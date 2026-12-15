@@ -643,6 +643,19 @@ void gm_801A4D34(void (*on_frame)(void), UNUSED GameSceneInfo* info)
         lb_800195D0();
 #ifdef MELEE_NATIVE
         MeleeNativeProcTracePoint("after-lb195");
+        {
+            /* Picture cap (MELEE_PICTURE_FPS / the lobby's Frame rate): in a
+             * fight, skip this iteration's draw on some frames. The logic
+             * frames above already ran; the next loop pass waits for the next
+             * 60 Hz poll as usual, and the open video frame stays held until
+             * the next drawn frame. */
+            int MeleeNativePictureSkip(int logic_frames);
+            if (temp_r25->unk_C == 0 &&
+                MeleeNativePictureSkip(pad_queue_count))
+            {
+                continue;
+            }
+        }
 #endif
         GXInvalidateVtxCache();
         GXInvalidateTexAll();

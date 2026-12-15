@@ -245,7 +245,8 @@ uint16_t settings_digest() {
         "MELEE_ONLINE_TEST_LOSS=", "MELEE_ONLINE_TEST_LAG_MS=", "MELEE_ONLINE_LEAVE_TO_MENU=", "MELEE_ROLLBACK_TRACE=",
         "MELEE_ROLLBACK_PROCTRACE=", "MELEE_ROLLBACK_WATCH=", "MELEE_ROLLBACK_DIAG=", "MELEE_ROLLBACK_SNAP=",
         "MELEE_ROLLBACK_HOT_GLOBALS=", "MELEE_ROLLBACK_WATCHDOG=", "MELEE_SIM_TIMING=", "MELEE_SLOW_FRAME_MS=",
-        "MELEE_STATE_HASH_LOG=", "MELEE_TRACE_PADS=", "MELEE_SHOW_FPS="};
+        "MELEE_STATE_HASH_LOG=", "MELEE_TRACE_PADS=", "MELEE_SHOW_FPS=", "MELEE_PICTURE_FPS=",
+        "MELEE_ONLINE_PICTURE_FPS="};
     std::vector<std::string> kept;
     for (char** e = environ; e && *e; ++e) {
         const char* v = *e;
@@ -342,6 +343,12 @@ struct HostEntry {
     Clock::time_point seen;
 };
 
+// The lobby's Frame rate setting snapped to 60 / 45 / 30 (settings.cfg online_frame_rate).
+int MeleeNativeLobbyFrameRate() {
+    const int v = MeleeNativeSettingsData.online_frame_rate;
+    return v <= 30 ? 30 : v <= 45 ? 45 : 60;
+}
+
 struct SessionPlan {
     bool valid = false;
     bool host = false;
@@ -354,6 +361,7 @@ struct SessionPlan {
     int players = 2;
     int port = 0;          // this device's GameCube port
     std::string peers;     // 3-4 players: MELEE_ONLINE_PEERS (one address per port, "-" for this device)
+    int picture_fps = 60;  // the host's lobby "Frame rate" (60/45/30); every player draws at it
 };
 
 // A guest that finished the handshake and waits in the host's lobby for the host to start.
@@ -427,7 +435,8 @@ struct SessionHeader { uint32_t seed; uint8_t delay; uint8_t guest_port; uint16_
 struct FileHeader { uint16_t name_length; uint16_t reserved; uint32_t size; };
 // 3-4 players: the host's "start now" to each waiting guest. ips[port] = that player's IPv4 as the
 // host sees it (network order); 0 for the host itself (the guest uses the address it connected to).
-struct StartMessage { uint32_t magic; uint8_t players; uint8_t your_port; uint8_t delay; uint8_t reserved; uint32_t seed; uint32_t ips[4]; };
+// picture_fps (was reserved; 0 = 60): the host's lobby Frame rate, 60 / 45 / 30, used by every player.
+struct StartMessage { uint32_t magic; uint8_t players; uint8_t your_port; uint8_t delay; uint8_t picture_fps; uint32_t seed; uint32_t ips[4]; };
 #pragma pack(pop)
 constexpr uint32_t kStartMagic = 0x5452544Du; // "MTRT"
 
@@ -672,7 +681,8 @@ void Lobby::start_match() {
         if (delay > 8) delay = 8;
     }
     const int players = static_cast<int>(guests_.size()) + 1;
-    StartMessage start{kStartMagic, static_cast<uint8_t>(players), 0, static_cast<uint8_t>(delay), 0, seed, {}};
+    const int picture_fps = MeleeNativeLobbyFrameRate();
+    StartMessage start{kStartMagic, static_cast<uint8_t>(players), 0, static_cast<uint8_t>(delay), static_cast<uint8_t>(picture_fps), seed, {}};
     for (size_t i = 0; i < guests_.size(); ++i) inet_pton(AF_INET, guests_[i].ip.c_str(), &start.ips[i + 1]);
     for (size_t i = 0; i < guests_.size(); ++i) {
         start.your_port = static_cast<uint8_t>(i + 1);
@@ -686,11 +696,11 @@ void Lobby::start_match() {
     }
     std::string peers = "-";
     for (const auto& g : guests_) peers += "," + g.ip;
-    logf("host starts the match: %d players, seed %u, delay %u, peers %s", players, seed, delay, peers.c_str());
+    logf("host starts the match: %d players, seed %u, delay %u, frame rate %d, peers %s", players, seed, delay, picture_fps, peers.c_str());
     {
         std::lock_guard lock(mutex_);
         plan_ = {true, true, guests_[0].ip, seed, delay, {}, MeleeNativeSettingsData.debug_overlays != 0,
-                 MeleeNativeSettingsData.debug_level, players, 0, players > 2 ? peers : std::string()};
+                 MeleeNativeSettingsData.debug_level, players, 0, players > 2 ? peers : std::string(), picture_fps};
     }
     set_status("Starting with " + std::to_string(players) + " players...");
     close_guests();
@@ -839,11 +849,12 @@ bool Lobby::handshake_guest(int fd, const HostEntry& target) {
         inet_ntop(AF_INET, &start.ips[port], text, sizeof text);
         peers += text;
     }
-    logf("host started the match: %u players, this is player %u, seed %u, delay %u", start.players, start.your_port + 1u,
-         start.seed, start.delay);
+    const int picture_fps = start.picture_fps == 30 ? 30 : start.picture_fps == 45 ? 45 : 60;
+    logf("host started the match: %u players, this is player %u, seed %u, delay %u, frame rate %d", start.players, start.your_port + 1u,
+         start.seed, start.delay, picture_fps);
     std::lock_guard lock(mutex_);
     plan_ = {true, false, target.ip, start.seed, start.delay, dir.string(), header.debug_overlays, header.debug_level,
-             start.players, start.your_port, start.players > 2 ? peers : std::string()};
+             start.players, start.your_port, start.players > 2 ? peers : std::string(), picture_fps};
     return true;
 }
 
@@ -1177,6 +1188,7 @@ void MeleeNativeNetplayMenuTick(void) {
         unsetenv("MELEE_ONLINE_PEERS");
     }
     setenv("MELEE_ONLINE_DELAY", std::to_string(plan.delay).c_str(), 1);
+    setenv("MELEE_ONLINE_PICTURE_FPS", std::to_string(plan.picture_fps).c_str(), 1);
     setenv("MELEE_TEST_SEED", std::to_string(plan.seed).c_str(), 1);
     setenv("MELEE_DEBUG_OVERLAYS", plan.debug_overlays ? "1" : "0", 1);
     setenv("MELEE_DEBUG_LEVEL", std::to_string(plan.debug_level).c_str(), 1);
@@ -1203,7 +1215,7 @@ void MeleeNativeNetplayClearEnvironment(void) {
     if (relaunch_pending) return;
     if (rt.active && rt.opened) rt.session.send_bye();
     for (const char* name : {"MELEE_ONLINE_ROLE", "MELEE_ONLINE_PEER", "MELEE_ONLINE_PORT", "MELEE_ONLINE_DELAY", "MELEE_ONLINE_AUTOPILOT",
-                             "AURORA_CARD_PATH_A", "MELEE_ONLINE_PLAYERS", "MELEE_ONLINE_PEERS"})
+                             "AURORA_CARD_PATH_A", "MELEE_ONLINE_PLAYERS", "MELEE_ONLINE_PEERS", "MELEE_ONLINE_PICTURE_FPS"})
         unsetenv(name);
     if (rt.active) for (const char* name : {"MELEE_TEST_SEED", "MELEE_DEBUG_OVERLAYS", "MELEE_DEBUG_LEVEL", "MELEE_DEBUG_MENU"}) unsetenv(name);
 }

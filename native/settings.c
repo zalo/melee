@@ -5,8 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const MeleeNativeSettings defaults = { 0, 0, 0, 0, 2, 0, 0, 1, 0 };
-MeleeNativeSettings MeleeNativeSettingsData = { 0, 0, 0, 0, 2, 0, 0, 1, 0 };
+static const MeleeNativeSettings defaults = { 0, 0, 0, 0, 2, 0, 0, 1, 0, 60 };
+MeleeNativeSettings MeleeNativeSettingsData = { 0, 0, 0, 0, 2, 0, 0, 1, 0, 60 };
 
 /* The file keeps lines it does not understand (future keys, hand-written comments), so a
  * newer build's settings survive a round trip through an older one. */
@@ -33,6 +33,7 @@ static struct key* keys(void) {
         { "low_detail_fighters", &MeleeNativeSettingsData.low_detail_fighters, 0, 1 },
         { "fighter_shadows", &MeleeNativeSettingsData.fighter_shadows, 0, 1 },
         { "ucf", &MeleeNativeSettingsData.ucf, 0, 1 },
+        { "online_frame_rate", &MeleeNativeSettingsData.online_frame_rate, 30, 60 },
         { NULL, NULL, 0, 0 },
     };
     return table;

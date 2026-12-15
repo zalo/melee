@@ -76,6 +76,19 @@ int mnOnline_Enabled(void)
     return enabled;
 }
 
+/// The lobby's Frame rate (settings.cfg online_frame_rate): 60, 45 or 30.
+static int lobby_frame_rate(void)
+{
+    int v = MeleeNativeSettingsData.online_frame_rate;
+    return v <= 30 ? 30 : v <= 45 ? 45 : 60;
+}
+
+static void set_lobby_frame_rate(int v)
+{
+    MeleeNativeSettingsData.online_frame_rate = v;
+    MeleeNativeSettingsSave();
+}
+
 // ---- rows
 // ------------------------------------------------------------------------------------
 enum RowKind {
@@ -85,7 +98,9 @@ enum RowKind {
     Row_Delay, ///< "Input delay  Auto / N"
     Row_Stop,  ///< host: "Close lobby"
     Row_Leave, ///< guest waiting: "Leave lobby"
-    Row_Controls, ///< "Controls": opens this device's controls page
+    Row_Controls,  ///< "Controls": opens this device's controls page
+    Row_FrameRate, ///< host: "Frame rate  60 / 45 / 30" for every player's
+                   ///< match picture
     // Controls page: this device's button profile, saved as it changes.
     Row_Buttons,   ///< A: edit the button list on the right panel
     Row_TapJump,   ///< "Tap jump  On / Off"
@@ -206,6 +221,7 @@ static u32 build_rows(void)
         }
         add_row(&n, Row_Start, 0, text);
         add_row(&n, Row_Delay, 0, "Input delay");
+        add_row(&n, Row_FrameRate, 0, "Frame rate");
         add_row(&n, Row_Controls, 0, "Controls");
         add_row(&n, Row_Stop, 0, "Close lobby");
     } else {
@@ -514,6 +530,9 @@ void mnOnline_Follow(HSD_GObj* gobj)
                                                        : Ctl_Rumble;
             strcpy(value, CALL(MeleeNativeControlsGet, item) ? "On" : "Off");
         }
+        if (i < n && rows[i].kind == Row_FrameRate) {
+            snprintf(value, sizeof(value), "%d", lobby_frame_rate());
+        }
         if (i < n && rows[i].kind == Row_Delay) {
             int d = MeleeNativeSettingsData.online_input_delay;
             if (d == 0) {
@@ -692,6 +711,15 @@ static void describe(char* out, size_t size)
         rows[mn_804A04F0.hovered_selection].kind == Row_Controls)
     {
         snprintf(out, size, "Change this device's buttons before the fight.");
+        return;
+    }
+    if (mn_804A04F0.hovered_selection < row_count &&
+        rows[mn_804A04F0.hovered_selection].kind == Row_FrameRate)
+    {
+        snprintf(out, size,
+                 lobby_frame_rate() == 60
+                     ? "Every player draws every frame."
+                     : "Fewer frames drawn, cooler. Game speed stays full.");
         return;
     }
     if (status == NULL) {
@@ -1109,6 +1137,13 @@ void mnOnline_Think(HSD_GObj* gobj)
             }
             MeleeNativeSettingsSave();
             break;
+        case Row_FrameRate:
+            sfxMove();
+            set_lobby_frame_rate(lobby_frame_rate() == 30
+                                     ? 60
+                                     : lobby_frame_rate() -
+                                           15); // A: 60 -> 45 -> 30 -> 60
+            break;
         case Row_Controls:
             sfxForward();
             page = 1;
@@ -1126,6 +1161,16 @@ void mnOnline_Think(HSD_GObj* gobj)
             break;
         }
     } else if (buttons & (MenuInput_Left | MenuInput_Right)) {
+        if (row->kind == Row_FrameRate) {
+            int fr = lobby_frame_rate();
+            if ((buttons & MenuInput_Left) && fr > 30) {
+                set_lobby_frame_rate(fr - 15);
+                sfxMove();
+            } else if ((buttons & MenuInput_Right) && fr < 60) {
+                set_lobby_frame_rate(fr + 15);
+                sfxMove();
+            }
+        }
         if (row->kind == Row_Delay) {
             int* d = &MeleeNativeSettingsData.online_input_delay;
             if ((buttons & MenuInput_Left) && *d > 0) {

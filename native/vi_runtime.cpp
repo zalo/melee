@@ -86,6 +86,23 @@ const unsigned max_retraces_per_wait = [] {
     const long n = std::strtol(v, nullptr, 10);
     return n < 1 ? 1u : n > 4 ? 4u : static_cast<unsigned>(n);
 }();
+// Match picture cap: in a fight, draw only fps/60 of the logic frames (30 = every other frame, 45 = three of
+// every four) while the game, the 60 Hz pad polls and rollback keep running every frame. Undrawn frames take the
+// same path as catch-up skips and rollback re-simulation (the logic-side camera / KO / JObj matrix / screen
+// syncs), so the simulation itself is unchanged. MELEE_ONLINE_PICTURE_FPS (the lobby host's "Frame rate", set
+// at the session relaunch) wins over MELEE_PICTURE_FPS. 60, unset or anything else = off.
+int picture_fps_from(const char* v) {
+    const long n = v && *v ? std::strtol(v, nullptr, 10) : 60;
+    return n <= 30 ? 30 : n <= 45 ? 45 : 60;
+}
+const int picture_fps = [] {
+    const char* online = std::getenv("MELEE_ONLINE_PICTURE_FPS");
+    const int fps = picture_fps_from(online && *online ? online : std::getenv("MELEE_PICTURE_FPS"));
+    if (fps < 60) std::fprintf(stderr, "[picture-cap] fights draw %d of 60 frames a second (logic stays 60)\n", fps);
+    return fps;
+}();
+unsigned picture_skips; // [perf] picture_skip=: draws skipped by the cap this window
+
 unsigned catchup_retraces;   // extra retraces delivered by catch-up in the current measurement window
 unsigned dropped_periods;    // missed periods beyond the cap (the game ran slower than real time)
 unsigned last_logic_frames;  // melee_native_logic_frames at the last [perf] line
@@ -161,6 +178,19 @@ void MeleeNativePumpArq(void);
 void MeleeNativeSampleKeyboard(void);
 void MeleeNativeKeyboardEvent(const SDL_Event*);
 void GXWaitDrawDone(void);
+int MeleeNativeInputInFight(void);
+// gmscene.c, after each scene-loop iteration's logic frames: 1 = skip this iteration's draw (picture cap).
+int MeleeNativePictureSkip(int logic_frames) {
+    static int credit = 0;
+    static bool was_fight = false;
+    const bool fight = picture_fps < 60 && MeleeNativeInputInFight();
+    if (!fight) { was_fight = false; return 0; }
+    if (!was_fight) { was_fight = true; credit = 60 - picture_fps; } // the first fight frame draws
+    credit += picture_fps * (logic_frames > 0 ? logic_frames : 1);
+    if (credit < 60) { ++picture_skips; return 1; }
+    credit %= 60;
+    return 0;
+}
 u32 VIGetRetraceCount(void) { return retraces; }
 u32 VIGetNextField(void) { return 0; } // Native presentation is progressive.
 u32 VIGetDTVStatus(void) { return 1; }
@@ -237,14 +267,14 @@ void VIWaitForRetrace(void) {
             last_logic_frames = melee_native_logic_frames;
             std::fprintf(stderr, "[perf] presented_fps=%.2f game_render_fps=%.2f logic_fps=%.2f frames=%u seconds=%.3f held_retraces=%u "
                                  "catchup_retraces=%u dropped_periods=%u rss_mb=%u pipelines=%llu live_pipelines=%llu evicted_pipelines=%llu "
-                                 "target_hz=60%s\n",
+                                 "target_hz=60%s picture_fps=%d picture_skip=%u\n",
                          measured_frames / seconds, measured_game_frames / seconds, logic_frames / seconds, measured_frames, seconds,
                          held_retraces, catchup_retraces, dropped_periods, melee_native_rss_mb(),
                          (unsigned long long) aurora_render_stats_created_pipelines(),
                          (unsigned long long) aurora_render_stats_live_pipelines(),
                          (unsigned long long) aurora_render_stats_evicted_pipelines(),
-                         driver_workaround ? " driver_workaround=per-draw-barrier" : "");
-            catchup_retraces = dropped_periods = 0;
+                         driver_workaround ? " driver_workaround=per-draw-barrier" : "", picture_fps, picture_skips);
+            catchup_retraces = dropped_periods = picture_skips = 0;
             if (const char* netplay = MeleeNativeNetplayStatsLine()) std::fprintf(stderr, "%s\n", netplay);
             if (breakdown) {
                 // Per presented frame, game-thread wall time: outside VI (simulation + GX recording),
