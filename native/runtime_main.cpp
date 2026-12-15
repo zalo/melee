@@ -406,9 +406,12 @@ int main(int argc, char** argv) {
     config.residentRecords = flag("MELEE_FLIP_RESIDENT_RECORDS", false);
     // Internal render-resolution divisor: 0 auto (quarter-res only on >=1080p panels), 1 native, 2 half,
     // 4 quarter. Default 0 so high-res desktops/TVs (Pi on a monitor) get the relief and handhelds stay full.
+    // 10-100 = percent of the render size (needs an Aurora with percent render scale, the aurora-arm PR); 40 is
+    // the size used for the H700 handheld online tests (with a 30 fps picture cap at stock clocks).
     {
         const long rs = number("MELEE_FLIP_RENDER_SCALE", 0);
-        config.renderScale = rs >= 4 ? 4u : rs >= 2 ? 2u : rs == 1 ? 1u : 0u;
+        config.renderScale = (rs >= 10 && rs <= 100) ? static_cast<unsigned>(rs)
+                           : rs >= 4 ? 4u : rs >= 2 ? 2u : rs == 1 ? 1u : 0u;
     }
     config.renderStats = std::getenv("MELEE_FLIP_PROFILE") != nullptr;
     config.sceneOnSurface = flag("MELEE_FLIP_SCENE_ON_SURFACE", true);
