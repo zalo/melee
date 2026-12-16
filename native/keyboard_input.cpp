@@ -12,8 +12,35 @@ static int ready_scene=-1;
 extern "C" void MeleeNativeRenderCheckScene(int);
 extern "C" void MeleeNativeMatrixScene(int);
 extern "C" void MeleeNativeNetplayScene(int) __attribute__((weak));
+extern "C" void MeleeNativeStageSceneChange(int scene); // stage_prewarm.cpp
+extern "C" int Player_GetPlayerState(int slot);
+extern "C" int Player_GetPlayerCharacter(int slot);
+// Aurora's page-cache warmer (zalo/aurora-arm dvd.cpp); weak so an older Aurora pin still links.
+extern "C" void aurora_dvd_warm_prefixes(const char* const* prefixes, int count) __attribute__((weak));
+// At match start, warm the page cache for files a fighter loads from disc mid-match: Zelda's and Sheik's
+// (the transform loads the partner on demand; a cold SD card froze a handheld ~0.5 s, on every device of an
+// online session) and Kirby's copy abilities (PlKbCp*, loaded on the first inhale of each fighter kind).
+// Timing only; AURORA_DVD_WARM=0 turns it off.
+static void warm_match_files() {
+    if(!aurora_dvd_warm_prefixes) return;
+    constexpr int kKirby=0x04, kZelda=0x12, kSheik=0x13; // CKind_Kirby, CKind_Zelda, CKind_Seak
+    const char* prefixes[3];
+    int n=0;
+    bool zelda=false, kirby=false;
+    for(int slot=0;slot<6;++slot) {
+        if(!Player_GetPlayerState(slot)) continue;
+        const int kind=Player_GetPlayerCharacter(slot);
+        if(kind==kZelda||kind==kSheik) zelda=true;
+        if(kind==kKirby) kirby=true;
+    }
+    if(zelda) { prefixes[n++]="PlZd"; prefixes[n++]="PlSk"; }
+    if(kirby) prefixes[n++]="PlKbCp";
+    if(n) aurora_dvd_warm_prefixes(prefixes,n);
+}
 extern "C" void MeleeNativeInputScene(int scene) {
     ready_scene=scene;
+    if(scene==2) warm_match_files();
+    MeleeNativeStageSceneChange(scene);
     if(MeleeNativeNetplayScene) MeleeNativeNetplayScene(scene);
     if(std::getenv("MELEE_TRACE_INPUT")) std::fprintf(stderr,"[input] ready scene %d\n",scene);
     MeleeNativeRenderCheckScene(scene);

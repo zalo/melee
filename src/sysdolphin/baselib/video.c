@@ -438,3 +438,17 @@ void HSD_VIInit(HSD_VIStatus* vi, void* xfb0, void* xfb1, void* xfb2)
     HSD_VICopyEFB2XFBPtr(HSD_VIGetVIStatus(), HSD_VIGetXFBPtr(idx),
                          HSD_RP_SCREEN);
 }
+
+#ifdef MELEE_NATIVE
+/* VI pacing latch check. True when the frame copied last is still waiting for
+ * its GX draw-done (WAITDONE) and nothing is queued as NEXT: a retrace now
+ * would not rotate the XFBs, the next copy would find no free XFB and the game
+ * would settle into one present per two retraces (30 fps while logic stays at
+ * 60). vi_runtime.cpp syncs the GX FIFO first when this is true. Read only. */
+int MeleeNativeXfbAwaitingDrawDone(void)
+{
+    return HSD_VIGetNbXFB() >= 2 &&
+           HSD_VISearchXFBByStatus(HSD_VI_XFB_WAITDONE) != -1 &&
+           HSD_VISearchXFBByStatus(HSD_VI_XFB_NEXT) == -1;
+}
+#endif

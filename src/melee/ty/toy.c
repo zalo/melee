@@ -5649,6 +5649,21 @@ void Toy_80310660(s32 arg0)
 
         if (idx != 0) {
             arg = 0;
+#ifdef MELEE_NATIVE
+            /* The buffer holds 13 ToyListEntry (0x30 bytes on a 64-bit host,
+               archive at +0x28), not 0x20-byte Ty25Entry; walking it with the
+               wrong stride freed other fields and crashed leaving the Trophies
+               screen (lbarchive.c:130 assert). */
+            (void) loopPtr;
+            for (count = 0; count < 0xD; count += 1) {
+                ToyListEntry* entry =
+                    &((struct TyDisplayData*) ty25)->entries[count];
+                if (entry->archive != NULL) {
+                    lbArchive_80016EFC(entry->archive);
+                    entry->archive = NULL;
+                }
+            }
+#else
             for (loopPtr = (Ty25Entry*) ty25, count = 0; count < 0xD;
                  count += 1, loopPtr += 1)
             {
@@ -5657,6 +5672,7 @@ void Toy_80310660(s32 arg0)
                     loopPtr->x14 = (void*) arg;
                 }
             }
+#endif
         }
 
         if (Toy_sbss_804D6EC8 != NULL) {

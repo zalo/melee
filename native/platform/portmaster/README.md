@@ -67,6 +67,15 @@ online match runs at the slower device's frame rate.
 | Start | Start |
 | Start + Select | Exit |
 
+## Performance tips (H700 handhelds such as the Anbernic RG SP)
+
+- If your CFW lets you set the CPU/GPU governor to performance for this port, do it: the game runs
+  noticeably smoother. The launcher leaves clocks to the CFW and to you.
+- At stock clocks, a smaller render size helps a lot: add `export MELEE_FLIP_RENDER_SCALE=40` to
+  `Melee.sh` (percent of the screen, 10-100; needs the matching aurora-arm build). Together with a
+  30 fps picture (the lobby's Frame rate row online, or `MELEE_PICTURE_FPS=30` offline, where
+  available) this kept online play steady and under 66 C on an RG SP.
+
 ## Online play (two devices on the same Wi-Fi)
 
 Both devices must run the same release of this port. In VS Mode > Melee, on the character select

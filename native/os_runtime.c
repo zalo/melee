@@ -197,6 +197,44 @@ void MeleeNativePumpAlarms(void) {
     OSRestoreInterrupts(enabled);
 }
 
+/* Pad-poll phase lock. Melee's pad polls come from a ~60 Hz periodic alarm on the
+ * OSTime clock, but alarms are only pumped right after each VI retrace wake, on a separate clock. The two
+ * periods differ slightly, so the alarm phase slowly drifts; while its fire time sits next to the wake time,
+ * wake jitter gives 0 or 2 polls per retrace, the scene loop holds a retrace at the pad queue, and logic 60 /
+ * presented 30 latches for tens of seconds (seen on an H700 handheld: every held retrace was at the pad queue). Called after each VI pump: if a
+ * ~1/60 s periodic alarm's next fire is within a quarter period of a retrace wake, move it to mid-way between
+ * wakes. In steady state every retrace still delivers exactly one poll; the shift is under half a period.
+ * MELEE_VI_POLL_LOCK=0 turns it off. ns_to_next_wake = time until the next retrace wake. Returns alarms moved. */
+unsigned MeleeNativeLockPollPhase(long long ns_to_next_wake) {
+    static int enabled_lock = -1, speed = 1;
+    if (enabled_lock < 0) {
+        const char* v = getenv("MELEE_VI_POLL_LOCK"); enabled_lock = !v || v[0] != '0';
+        const char* s = getenv("MELEE_TEST_SPEED"); speed = s ? atoi(s) : 1;
+        if (speed < 1) speed = 1;
+        if (speed > 16) speed = 16;
+    }
+    if (!enabled_lock || ns_to_next_wake <= 0) return 0;
+    const OSTime ref = (OSTime) OSSecondsToTicks(1.0 / 60);
+    unsigned moved = 0;
+    int enabled = OSDisableInterrupts();
+    const OSTime now = alarm_now();
+    const OSTime wake = now + (OSTime) ((double) ns_to_next_wake * OS_TIMER_CLOCK / 1e9 * speed);
+    for (OSAlarm* p = alarms; p; p = p->next) {
+        if (p->period <= 0 || p->period < ref - ref / 50 || p->period > ref + ref / 50) continue;
+        const OSTime q = p->period / 4, e = p->fire - wake;
+        if (p->fire <= now || e <= -q - q || e >= q + q) continue;  /* due now, or not near the next wake */
+        if (e > -q && e < q) {
+            /* Next fire within a quarter period of the next wake: put it mid-way before that wake (it is
+             * still delivered there), or after it if that point has already passed. */
+            OSTime target = wake - p->period / 2;
+            if (target <= now) target = wake + p->period / 2;
+            p->fire = target; ++moved;
+        }
+    }
+    OSRestoreInterrupts(enabled);
+    return moved;
+}
+
 static void save_settings(void) {
     if (!settings_path[0]) return;
     char temp[PATH_MAX];

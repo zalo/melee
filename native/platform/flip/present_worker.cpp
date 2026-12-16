@@ -251,7 +251,17 @@ const bool poolEnabled = [] { const char* v = std::getenv("MELEE_FLIP_SWAPCHAIN_
 void recycle_texture(const Frame& frame) {
     if (!poolEnabled) { glDeleteTextures(1, &frame.texture); return; }
     std::lock_guard lock(poolMutex);
-    if (pool.size() >= 4) { glDeleteTextures(1, &frame.texture); return; }
+    if (pool.size() >= 4) {
+        // After a render-size change (aurora_set_render_scale, e.g. per stage) drop an old-size texture first,
+        // so a pool full of stale sizes doesn't turn every new-size frame into an allocation.
+        for (auto it = pool.begin(); it != pool.end(); ++it) {
+            if (it->width != frame.width || it->height != frame.height) {
+                glDeleteTextures(1, &it->texture); pool.erase(it);
+                pool.push_back({frame.texture, frame.width, frame.height}); return;
+            }
+        }
+        glDeleteTextures(1, &frame.texture); return;
+    }
     pool.push_back({frame.texture, frame.width, frame.height});
 }
 GLuint acquire(uint32_t width, uint32_t height) {

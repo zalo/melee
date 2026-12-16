@@ -6,6 +6,7 @@
 #include <aurora/event.h>
 #include <dolphin/vi.h>
 #include <dolphin/os.h>
+#include <dolphin/pad.h>
 #include <imgui.h>
 #include <chrono>
 #include <thread>
@@ -86,9 +87,22 @@ const unsigned max_retraces_per_wait = [] {
     const long n = std::strtol(v, nullptr, 10);
     return n < 1 ? 1u : n > 4 ? 4u : static_cast<unsigned>(n);
 }();
+// For the first MELEE_START_HOLD_FRAMES retrace waits after a fight starts (default 180 = 3 s, covers Ready/GO;
+// 0 = off), catch-up is off, so first-use shader compiles slow the game down instead of skipping frames: the fight
+// waits for them. Offline only in effect (deterministic/online mode already runs one retrace per wait).
+unsigned start_hold_left;
+const unsigned start_hold_frames = [] {
+    const char* v = std::getenv("MELEE_START_HOLD_FRAMES");
+    if (!v || !*v) return 180u;
+    const long n = std::strtol(v, nullptr, 10);
+    return n < 0 ? 0u : n > 1200 ? 1200u : static_cast<unsigned>(n);
+}();
+unsigned start_hold_waits; // [perf]: waits held this window
 unsigned catchup_retraces;   // extra retraces delivered by catch-up in the current measurement window
 unsigned dropped_periods;    // missed periods beyond the cap (the game ran slower than real time)
 unsigned last_logic_frames;  // melee_native_logic_frames at the last [perf] line
+unsigned xfb_late, xfb_stuck; // latch guard (VIWaitForRetrace): XFB copy still awaiting draw-done at a retrace
+unsigned poll_locks;         // pad-alarm phase moves (MeleeNativeLockPollPhase)
 // Critical-path breakdown for the [perf] line: MELEE_FLIP_PROFILE (with Aurora's render statistics) or
 // MELEE_VI_TIMING (game-thread timers only, cheap enough for the RG351P).
 const bool breakdown = [] {
@@ -151,6 +165,11 @@ struct FpsOverlay {
 } fps_overlay;
 }
 extern "C" {
+int MeleeNativeLoadingPending(void);
+int MeleeNativeLoadingStep(double budget_ms, unsigned* done, unsigned* total);
+void MeleeNativeDrawLoading(float progress, double seconds);
+void MeleeNativeRollbackBeat(void) __attribute__((weak)); // rollback.cpp (online PR), if linked
+void MeleeNativeStartHold(void) { start_hold_left = start_hold_frames; }
 void MeleeNativeGameFrame(void) { ++measured_game_frames; }
 void MeleeNativeCheckFrame(void);
 void MeleeNativeFrameReady(void) { frame_ready = true; }
@@ -160,6 +179,8 @@ void MeleeNativePumpArq(void);
 void MeleeNativeSampleKeyboard(void);
 void MeleeNativeKeyboardEvent(const SDL_Event*);
 void GXWaitDrawDone(void);
+void AuroraGXSync(void);
+int MeleeNativeXfbAwaitingDrawDone(void);
 u32 VIGetRetraceCount(void) { return retraces; }
 u32 VIGetNextField(void) { return 0; } // Native presentation is progressive.
 u32 VIGetDTVStatus(void) { return 1; }
@@ -172,6 +193,34 @@ VIRetraceCallback VISetPreRetraceCallback(VIRetraceCallback callback) {
 }
 VIRetraceCallback VISetPostRetraceCallback(VIRetraceCallback callback) {
     auto previous = after_retrace; after_retrace = callback; return previous;
+}
+static void run_loading_screen() {
+    // Close the open setup frame first (it holds no copy yet; presenting it shows the last image or black).
+    if (frame_active) { aurora_end_frame(); frame_active = false; }
+    // A rumble the game started before the fight (stage select) kept the motor running for the whole loading
+    // screen, because the game's rumble timer does not tick while we hold it here. Stop every motor now; once the
+    // fight runs the game drives rumble as usual. Output only.
+    for (u32 chan = 0; chan < PAD_CHANMAX; ++chan) PADControlMotor(chan, PAD_MOTOR_STOP_HARD);
+    const auto start = Clock::now();
+    unsigned done = 0, total = 0, shown = 0;
+    for (;;) {
+        // The first 0.3 s build without drawing: a warm cache finishes before any loading picture would flash.
+        const double since = std::chrono::duration<double>(Clock::now() - start).count();
+        const int more = MeleeNativeLoadingStep(since < 0.3 ? 300.0 - since * 1000.0 : 80.0, &done, &total);
+        if (MeleeNativeRollbackBeat) MeleeNativeRollbackBeat(); // its watchdog must not read loading as a hang
+        for (auto event = aurora_update(); event && event->type != AURORA_NONE; ++event)
+            if (event->type == AURORA_EXIT) MeleeNativeQuit();
+        if (!more) break;
+        if (std::chrono::duration<double>(Clock::now() - start).count() >= 0.3 && aurora_begin_frame()) {
+            ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(0, 0, 0, 255));
+            MeleeNativeDrawLoading(total ? static_cast<float>(done) / static_cast<float>(total) : 0.0f,
+                                   std::chrono::duration<double>(Clock::now() - start).count());
+            aurora_end_frame();
+            ++shown;
+        }
+    }
+    std::fprintf(stderr, "[loading] fight held %.0f ms for %u pipelines, %u loading frames shown\n",
+                 std::chrono::duration<double, std::milli>(Clock::now() - start).count(), total, shown);
 }
 void VIWaitForRetrace(void) {
     const auto entered = Clock::now();
@@ -224,14 +273,15 @@ void VIWaitForRetrace(void) {
             last_logic_frames = melee_native_logic_frames;
             std::fprintf(stderr, "[perf] presented_fps=%.2f game_render_fps=%.2f logic_fps=%.2f frames=%u seconds=%.3f held_retraces=%u "
                                  "catchup_retraces=%u dropped_periods=%u rss_mb=%u pipelines=%llu live_pipelines=%llu evicted_pipelines=%llu "
-                                 "target_hz=60%s\n",
+                                 "xfb_late=%u xfb_stuck=%u poll_locks=%u start_hold=%u target_hz=60%s\n",
                          measured_frames / seconds, measured_game_frames / seconds, logic_frames / seconds, measured_frames, seconds,
                          held_retraces, catchup_retraces, dropped_periods, melee_native_rss_mb(),
                          (unsigned long long) aurora_render_stats_created_pipelines(),
                          (unsigned long long) aurora_render_stats_live_pipelines(),
                          (unsigned long long) aurora_render_stats_evicted_pipelines(),
+                         xfb_late, xfb_stuck, poll_locks, start_hold_waits,
                          driver_workaround ? " driver_workaround=per-draw-barrier" : "");
-            catchup_retraces = dropped_periods = 0;
+            catchup_retraces = dropped_periods = xfb_late = xfb_stuck = poll_locks = start_hold_waits = 0;
             if (const char* netplay = MeleeNativeNetplayStatsLine()) std::fprintf(stderr, "%s\n", netplay);
             if (breakdown) {
                 // Per presented frame, game-thread wall time: outside VI (simulation + GX recording),
@@ -260,12 +310,20 @@ void VIWaitForRetrace(void) {
             measurement_start = measured_now;
         }
     } else if (frame_active) ++held_retraces;
+    // A fight's stage prewarm is queued (stage_prewarm.cpp): build it here, before the fight's first logic frame, so
+    // Ready/GO and the clock wait for it. Frames shown meanwhile hold only a black clear and the loading picture
+    // (MeleeNativeDrawLoading); game logic, alarms and pads are not pumped.
+    if (MeleeNativeLoadingPending()) {
+        run_loading_screen();
+        next_retrace = Clock::now() - frame_period; // no catch-up burst for the time spent loading
+    }
     next_retrace += frame_period;
     const auto now = Clock::now();
     // Late by whole periods: deliver one retrace per missed period below (each polls the pads, and
     // Melee's scene loop runs one update per queued poll before it draws), forgive the rest.
     const vi_pacing::Plan pacing = vi_pacing::plan(std::chrono::duration_cast<std::chrono::nanoseconds>(now - next_retrace),
-                                                   max_retraces_per_wait);
+                                                   start_hold_left ? 1u : max_retraces_per_wait);
+    if (start_hold_left) { --start_hold_left; ++start_hold_waits; }
     next_retrace += frame_period * (pacing.retraces - 1);
     catchup_retraces += pacing.retraces - 1;
     dropped_periods += pacing.dropped_periods;
@@ -286,6 +344,9 @@ void VIWaitForRetrace(void) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     if (breakdown) sum_begin_ms += ms(Clock::now() - woke);
+    // Keep the pad-poll alarm's phase away from the retrace wake (see MeleeNativeLockPollPhase).
+    poll_locks += MeleeNativeLockPollPhase(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        next_retrace + frame_period - Clock::now()).count());
     MeleeNativeSampleKeyboard();
     // Melee has two XFBs, and an XFB only becomes NEXT when Aurora's FIFO thread reaches the frame's
     // draw-done token. If that lands after this retrace, the game waits a whole tick for a free XFB, runs
@@ -293,6 +354,19 @@ void VIWaitForRetrace(void) {
     // Letting the translator finish the last frame before the retrace keeps the phase at 60 Hz.
     static const bool wait_draw_done = [] { const char* v = std::getenv("MELEE_VI_DRAWDONE_WAIT"); return !v || v[0] != '0'; }();
     if (wait_draw_done) GXWaitDrawDone();
+    // Latch guard: handheld runs showed ~70 s stretches at 33 fps presented with logic at 60 and every other
+    // retrace held: the last copied XFB was still waiting for its draw-done when the retrace ran, so the XFBs
+    // never rotated in time. If that is the case here, drain the GX FIFO (runs the draw-done callback) before the
+    // retrace. MELEE_VI_XFB_SYNC=0 turns it off; xfb_late / xfb_stuck in the [perf] line count how often it fired /
+    // did not help.
+    static const bool xfb_sync = [] { const char* v = std::getenv("MELEE_VI_XFB_SYNC"); return !v || v[0] != '0'; }();
+    if (MeleeNativeXfbAwaitingDrawDone()) {
+        ++xfb_late;
+        if (xfb_sync) {
+            AuroraGXSync();
+            if (MeleeNativeXfbAwaitingDrawDone()) ++xfb_stuck;
+        }
+    }
     // One retrace normally; several when catching up. HSD's own pre/post callbacks only rotate the
     // XFBs when a new frame is pending, so the extra ones just poll the pads (lb_0195.c) into the
     // queue the scene loop drains.
