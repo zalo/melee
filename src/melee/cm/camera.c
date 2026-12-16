@@ -7,6 +7,9 @@
 
 #include <math.h>
 #include <placeholder.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "forward.h"
 #include "types.h"
@@ -52,6 +55,35 @@
 
 /// The main camera used in game scenes.
 /* 452C68 */ static Camera game_camera;
+#ifdef MELEE_NATIVE
+void* MeleeNativeGameCamera(unsigned* size)
+{
+    *size = sizeof(game_camera);
+    return &game_camera;
+}
+/* Rollback: the camera CObj (eye, interest, fov) is only set by the draw
+ * callback fn_800301D0 -> Camera_8002A4AC, yet match logic reads it
+ * (Camera_80030CFC "subject on screen", Camera_80030BBC, Camera_800307D0:
+ * offscreen bubbles, stage hazards). Frames run without drawing (rollback
+ * re-runs, sync tests, catch-up's skipped draws) then saw an older camera than
+ * live frames, which desynced (Venom f6243 sync test; likely YS online f2284).
+ * Called after every match logic frame, live or re-run, it sets the CObj from
+ * this frame's transform, exactly what the next draw sets anyway, so logic
+ * always sees the same camera whether or not a frame was drawn.
+ * MELEE_CAMERA_LOGIC_SYNC=0 = off. */
+void MeleeNativeCameraLogicSync(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("MELEE_CAMERA_LOGIC_SYNC");
+        on = !(v != NULL && strcmp(v, "0") == 0);
+        fprintf(stderr, "[camera-logic-sync] %s\n", on ? "on" : "off");
+    }
+    if (on && game_camera.gobj != NULL && game_camera.gobj->hsd_obj != NULL) {
+        Camera_8002A4AC(game_camera.gobj);
+    }
+}
+#endif
 /* 453004 */ CameraDebugMode cm_80453004;
 
 /* 3BCB18 */ static CameraModeCallbacks cm_803BCB18 = {

@@ -81,7 +81,42 @@ extern "C" void MeleeNativeRegisterVertexBuffer(const void* data,size_t size,int
     assert(data&&size&&!little); assert(registered.emplace(data,size).second);
 }
 extern "C" void MeleeNativeUnregisterVertexBuffer(const void* data) { assert(registered.erase(data)==1); }
+extern "C" size_t MeleeNativeArchiveJournalMark(void);
+extern "C" int MeleeNativeArchiveJournalUndo(size_t);
+extern "C" void MeleeNativeArchiveJournalTrim(size_t,int);
+// Rollback: an archive replaced after a snapshot comes back (alive, same objects) when the snapshot
+// is restored; one made after it goes away; nothing is freed while a snapshot can still go back to it.
+static void checkRollbackJournal() {
+    const char name[]="ALDYakuAll";
+    std::vector<std::byte> bytes(32+28+8+8+sizeof(name));
+    put(bytes,0,bytes.size());put(bytes,4,28);put(bytes,8,2);put(bytes,12,1);
+    put(bytes,32,4);put(bytes,36,0x1C000000);put(bytes,40,16);
+    put(bytes,44,0x04000003);put(bytes,48,0x04000007);
+    put(bytes,52,0x1C000000);
+    put(bytes,60,0);put(bytes,64,8);
+    std::memcpy(bytes.data()+76,name,sizeof(name));
+    auto buffer=bytes; // one game buffer, reloaded in place (as a fighter's motion file is)
+    int key;
+    assert(MeleeNativeArchiveCreate(&key,buffer.data(),buffer.size())==0);
+    auto first=static_cast<unsigned**>(MeleeNativeArchivePublic(&key,name))[0];
+    const size_t mark=MeleeNativeArchiveJournalMark();
+    put(buffer,48,0x04000009);
+    assert(MeleeNativeArchiveCreate(&key,buffer.data(),buffer.size())==0);
+    auto second=static_cast<unsigned**>(MeleeNativeArchivePublic(&key,name))[0];
+    assert(second!=first&&second[3]==0x04000009);
+    assert(first[3]==0x04000007); // still alive (ASan would catch a free)
+    int other_key; auto extra=bytes;
+    assert(MeleeNativeArchiveCreate(&other_key,extra.data(),extra.size())==0);
+    assert(MeleeNativeArchiveJournalUndo(mark)==0);
+    put(buffer,48,0x04000007);
+    assert(static_cast<unsigned**>(MeleeNativeArchivePublic(&key,name))[0]==first);
+    assert(MeleeNativeScriptPointer(first+1)==first+3);
+    MeleeNativeArchiveJournalTrim(SIZE_MAX,0);
+    MeleeNativeArchiveRelease(buffer.data());
+    std::fprintf(stderr,"[archive-test] rollback journal ok\n");
+}
 int main(int argc,char** argv) {
+    checkRollbackJournal();
     checkExternalBindings();checkScriptAddressSpace();checkAnimationIndexing();MeleeCheckStageFlags();
     int key;
     unsigned char malformed[32]={0}; assert(MeleeNativeArchiveCreate(&key,malformed,sizeof(malformed))==-1);

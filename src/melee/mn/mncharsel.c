@@ -1,3 +1,7 @@
+#ifdef MELEE_NATIVE
+#include "mnonline.h"
+#include <melee/gm/gm_1A3F.h>
+#endif
 #include "mncharsel.h"
 
 #include <melee/ft/forward.h>
@@ -42,6 +46,9 @@
 #include <sysdolphin/baselib/random.h>
 #include <sysdolphin/baselib/sislib.h>
 #include <sysdolphin/baselib/sislib_font.h>
+#ifdef MELEE_NATIVE
+#include <stdlib.h>
+#endif
 
 static u8 mnCharSel_804D50C8[4] = { 1, 2, 4, 8 };
 static u8 mnCharSel_804D50CC[4] = { 1, 0, 0, 2 };
@@ -443,6 +450,25 @@ static inline void getStickDelta(int port, f32* dx, f32* dy)
         *dx = adj * sinf(angle);
         *dy = adj * cosf(angle);
     }
+#ifdef MELEE_NATIVE
+    {
+        /* MELEE_CSS_CURSOR_PCT=25..100 slows the character select hand (a
+         * handheld d-pad reads as a full-tilt stick, hard to aim). A MELEE_*
+         * variable: in the netplay settings digest, so both devices must match
+         * (launcher default). */
+        static f32 k = -1.0F;
+        if (k < 0.0F) {
+            const char* v = getenv("MELEE_CSS_CURSOR_PCT");
+            long n = v != NULL ? strtol(v, NULL, 10) : 100;
+            if (n < 25 || n > 100) {
+                n = 100;
+            }
+            k = (f32) n / 100.0F;
+        }
+        *dx *= k;
+        *dy *= k;
+    }
+#endif
 }
 
 static inline void drawTimeText(HSD_Text* x, HSD_Text* y, int hours,
@@ -5415,6 +5441,22 @@ void mnCharSel_Scene_OnFrame(void)
         gm_801A4B60();
         return;
     }
+#ifdef MELEE_NATIVE
+    // Select (or Z) here opens the online lobby page of the main
+    // menu (MELEE_LOBBY_STYLE=melee); Back there returns to this screen.
+    if (gm_GetCurrentGameMode() == GM_VS && mnOnline_CssWantsLobby()) {
+        sfxForward();
+        lb_800145F4();
+        mn_8022F138(1, 8);
+        HSD_SisLib_803A5E70();
+        // Not mn_8022F268: it sets force_main_menu, which skipped the lobby
+        // request and landed on the main menu (found in testing).
+        mnOnline_SetSceneRequest();
+        gm_ChangeGameModeAfterCurrentScene(GM_MENU);
+        gm_801A4B60();
+        return;
+    }
+#endif
     if (mnCharSel_804D6CF2 != 0) {
         mnCharSel_804D6CF2--;
     }

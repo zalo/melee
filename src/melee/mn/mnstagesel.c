@@ -1,4 +1,7 @@
 #include "mnstagesel.h"
+#ifdef MELEE_NATIVE
+#include <stdlib.h>
+#endif
 
 #include <placeholder.h>
 
@@ -362,6 +365,36 @@ void fn_8025A310(HSD_GObj* gobj)
         return;
     }
     HSD_JObjGetTranslation(jobj, &sp1C);
+#ifdef MELEE_NATIVE
+    {
+        /* MELEE_SSS_CURSOR_PCT=25..100 slows the stage select cursor (a
+         * handheld d-pad reads as a full-tilt stick). A MELEE_* variable, so
+         * it is in the netplay settings digest and both devices must match. */
+        static f32 k = -1.0F;
+        if (k < 0.0F) {
+            const char* v = getenv("MELEE_SSS_CURSOR_PCT");
+            long n = v != NULL ? strtol(v, NULL, 10) : 100;
+            if (n < 25 || n > 100) {
+                n = 100;
+            }
+            k = 0.03f * (f32) n / 100.0F;
+        }
+        sp1C.x = k * mnStageSel_804D6CAC + sp1C.x;
+        if (-27.0F > sp1C.x) {
+            sp1C.x = -27.0F;
+        }
+        if (27.0F < sp1C.x) {
+            sp1C.x = 27.0F;
+        }
+        sp1C.y = k * mnStageSel_804D6CAD + sp1C.y;
+        if (-19.0F > sp1C.y) {
+            sp1C.y = -19.0F;
+        }
+        if (19.0F < sp1C.y) {
+            sp1C.y = 19.0F;
+        }
+    }
+#else
     sp1C.x = 0.03f * mnStageSel_804D6CAC + sp1C.x;
     if (-27.0F > sp1C.x) {
         sp1C.x = -27.0F;
@@ -376,6 +409,7 @@ void fn_8025A310(HSD_GObj* gobj)
     if (19.0F < sp1C.y) {
         sp1C.y = 19.0F;
     }
+#endif
 
     HSD_JObjSetTranslate(jobj, &sp1C);
     lb_8000B1CC(jobj, NULL, &sp1C);

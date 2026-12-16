@@ -19,6 +19,9 @@ static_assert(offsetof(MeleePadStatus, err) == offsetof(PADStatus, err));
 // netplay.cpp and keyboard_input.cpp, absent from the pad unit tests.
 extern "C" int MeleeNativeNetplayActive(void) __attribute__((weak));
 extern "C" int MeleeNativeNetplayPads(void* pads) __attribute__((weak));
+// controls_profile.cpp / keyboard_input.cpp, absent from the pad unit tests.
+extern "C" void MeleeNativeControlsApply(void* pad, int in_fight) __attribute__((weak));
+extern "C" int MeleeNativeInputInFight(void) __attribute__((weak));
 extern "C" int MeleeNativeScriptActive(void) __attribute__((weak));
 extern "C" void MeleeNativeScriptPoll(void) __attribute__((weak));
 extern "C" void MeleeNativeNetplayLobbyInput(void* pads) __attribute__((weak));
@@ -100,6 +103,10 @@ extern "C" u32 MeleeNativePADRead(MeleePadStatus* output) {
     if(keyboard.substickY) player.substickY=keyboard.substickY;
     if(keyboard.button&PAD_TRIGGER_L) player.triggerLeft=255;
     if(keyboard.button&PAD_TRIGGER_R) player.triggerRight=255;
+    // Controls profile (Online Play > Controls): this device's own pad, fights only, before the
+    // netplay capture below, so the other players receive the remapped presses (no desync).
+    if (MeleeNativeControlsApply)
+        MeleeNativeControlsApply(&player, MeleeNativeInputInFight ? MeleeNativeInputInFight() : 0);
     // Online lobby (Z on the character select screen): reads and, while open, swallows port 0.
     if (MeleeNativeNetplayLobbyInput) MeleeNativeNetplayLobbyInput(output);
     // Online play: port 0 now holds this player's input; the session moves it to its GameCube

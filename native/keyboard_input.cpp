@@ -12,8 +12,10 @@ static int ready_scene=-1;
 extern "C" void MeleeNativeRenderCheckScene(int);
 extern "C" void MeleeNativeMatrixScene(int);
 extern "C" void MeleeNativeNetplayScene(int) __attribute__((weak));
+extern "C" void MeleeNativeRollbackScene(int scene);
 extern "C" void MeleeNativeInputScene(int scene) {
     ready_scene=scene;
+    MeleeNativeRollbackScene(scene);
     if(MeleeNativeNetplayScene) MeleeNativeNetplayScene(scene);
     if(std::getenv("MELEE_TRACE_INPUT")) std::fprintf(stderr,"[input] ready scene %d\n",scene);
     MeleeNativeRenderCheckScene(scene);
@@ -35,6 +37,29 @@ static void puppetAutopilot() {
 // Opt-in integration-test input, sampled at the same VI boundary as real keys.
 // Each line is "frame_count keys" (e.g. "2 X", "20 W", "60 NONE").
 // Timing is in game retraces, independent of CUA/OS key injection latency.
+// Lobby page: Select held in an input script line.
+static bool script_select=false;
+// Bit 0: Select (SDL "back") held on any gamepad or in the input script; bit 1: Start held; bit 2: L1
+// (left shoulder, not a GameCube button: the controls profile can map it). The GameCube pad has no
+// Select, so the online lobby page (mnonline.c, netplay.cpp) reads it here.
+// Controls profile: fights only (scene 2 = match), so menus keep the plain layout.
+extern "C" int MeleeNativeInputInFight(void) { return ready_scene==2; }
+extern "C" int MeleeNativeSelectState(void) {
+    int state=script_select?1:0;
+    int count=0;
+    SDL_JoystickID* ids=SDL_GetGamepads(&count);
+    if(ids) {
+        for(int i=0;i<count;++i) {
+            SDL_Gamepad* pad=SDL_GetGamepadFromID(ids[i]);
+            if(!pad) continue;
+            if(SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_BACK)) state|=1;
+            if(SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_START)) state|=2;
+            if(SDL_GetGamepadButton(pad,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) state|=4;
+        }
+        SDL_free(ids);
+    }
+    return state;
+}
 static bool replayInput() {
     static const char* path=std::getenv("MELEE_INPUT_SCRIPT");
     if(!path) return false;
@@ -81,7 +106,7 @@ static bool replayInput() {
                 std::fprintf(stderr,"Invalid input script line %u\n",line_number);std::abort();
             }
             const std::string key=token;
-            buttons=0;x=0;y=0;cx=0;cy=0;wait_scene=-1;
+            buttons=0;x=0;y=0;cx=0;cy=0;wait_scene=-1;script_select=false;
             if(key=="SCENE_TITLE") wait_scene=0;
             else if(key=="SCENE_MENU") wait_scene=1;
             else if(key=="SCENE_MATCH") wait_scene=2;
@@ -105,6 +130,8 @@ static bool replayInput() {
                     else if(part=="E") buttons|=PAD_TRIGGER_R;
                     else if(part=="R") buttons|=PAD_TRIGGER_Z;
                     else if(part=="START") buttons|=PAD_BUTTON_START;
+                    // Select: not a GameCube button (MeleeNativeSelectState).
+                    else if(part=="SELECT") script_select=true;
                     // GameCube D-pad (the debug overlay chords use it with R, X and Y).
                     else if(part=="DU") buttons|=PAD_BUTTON_UP;
                     else if(part=="DD") buttons|=PAD_BUTTON_DOWN;
@@ -127,6 +154,7 @@ static bool replayInput() {
             finished=false;found=true;break;
         }
         if(!found) {
+            script_select=false;
             if(!finished) std::fprintf(stderr,MeleeNativePuppetLevel(0)?"[input-test] script finished; puppet autopilot\n":"[input-test] script finished; manual control restored\n");
             finished=true;buttons=0;x=0;y=0;
         }

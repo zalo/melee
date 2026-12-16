@@ -1,5 +1,8 @@
 #include "ftdrawcommon.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #ifdef MELEE_NATIVE
 #include "melee_settings.h"
 #endif
@@ -393,6 +396,40 @@ static inline void ftDrawCommon_80080E18_inline2(HSD_GObj* gobj, Fighter* old)
 
     HSD_JObjSetTranslate(jobj, pos);
 }
+
+#ifdef MELEE_NATIVE
+/* Rollback: in the screen KO states (DeadUp / DeadUpFall, x2220_b7) the
+ * fighter's position is set by its DRAW callback below (camera inverse view x
+ * offset -> cur_pos), and match logic then reads cur_pos. Frames that are not
+ * drawn (rollback re-runs, sync tests, catch-up's skipped draws, a peer that
+ * draws less often) missed that write and desynced (Venom sf 6243 / YS sf 1507
+ * in the items-off sync tests, YS online f2284). Called after every match
+ * logic frame, after the camera CObj sync (camera.c), it does the same write
+ * from the same inputs; the draw that follows repeats it with identical
+ * values, so drawn play is unchanged. MELEE_FIGHTER_KO_SYNC=0 turns it off
+ * (diagnostic). */
+void MeleeNativeFighterKoSync(void)
+{
+    static int on = -1;
+    HSD_GObj* gobj;
+    if (on < 0) {
+        const char* v = getenv("MELEE_FIGHTER_KO_SYNC");
+        on = !(v != NULL && v[0] == '0');
+        fprintf(stderr, "[fighter-ko-sync] %s\n", on ? "on" : "off");
+    }
+    if (!on || HSD_GObjPLinkHead == NULL) {
+        return;
+    }
+    for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL;
+         gobj = gobj->next)
+    {
+        Fighter* fp = gobj->user_data;
+        if (fp != NULL && !fp->is_sleeping && fp->x2220_b7) {
+            ftDrawCommon_80080E18_inline2(gobj, fp);
+        }
+    }
+}
+#endif
 
 void ftDrawCommon_80080E18(HSD_GObj* gobj, intptr_t arg1)
 {

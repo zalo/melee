@@ -24,13 +24,20 @@ constexpr unsigned kRingBlocks = 64; // 320 ms
 int16_t ring[kRingBlocks][320];
 std::atomic<unsigned> ring_head{0}, ring_tail{0}; // producer: game thread, consumer: audio thread
 }
+// Rollback: the tick phase is simulation state (it decides 3 or 4 AX frames), so
+// rollback.cpp saves and restores it with the rest; while frames are re-simulated the engine still
+// advances but its output is dropped (that sound was already heard, or never should be).
+static unsigned audio_tick_phase = 0;
+extern "C" unsigned MeleeNativeAudioTickPhase(void) { return audio_tick_phase; }
+extern "C" void MeleeNativeAudioSetTickPhase(unsigned phase) { audio_tick_phase = phase; }
+extern "C" int melee_native_resimulating __attribute__((weak));
 extern "C" void MeleeNativeAudioTick(void) {
     if (!renderer || !deterministic_audio()) return;
-    static unsigned phase = 0;
-    const unsigned frames = (phase++ % 3 == 2) ? 4 : 3;
+    const unsigned frames = (audio_tick_phase++ % 3 == 2) ? 4 : 3;
+    const bool resim = &melee_native_resimulating && melee_native_resimulating;
     for (unsigned i = 0; i < frames; ++i) {
         const unsigned head = ring_head.load(std::memory_order_relaxed);
-        if (head - ring_tail.load(std::memory_order_acquire) < kRingBlocks) {
+        if (!resim && head - ring_tail.load(std::memory_order_acquire) < kRingBlocks) {
             renderer(ring[head % kRingBlocks], 160);
             ring_head.store(head + 1, std::memory_order_release);
         } else {

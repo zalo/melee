@@ -11,6 +11,9 @@ HSD_RumbleData HSD_Rumble_804C22E0[4];
 
 #ifdef MELEE_NATIVE
 int MeleeNativeMotorMuted(void);
+/* Controls profile: Rumble Off (output only, this device; stops still go
+ * through). */
+int MeleeNativeControlsRumbleAllowed(void) __attribute__((weak));
 #endif
 
 void HSD_PadRumbleOn(u8 no)
@@ -256,6 +259,13 @@ void HSD_PadRumbleInterpret(void)
                 PADControlMotor(i, 0);
                 break;
             case 2:
+#ifdef MELEE_NATIVE
+                if (MeleeNativeControlsRumbleAllowed &&
+                    !MeleeNativeControlsRumbleAllowed())
+                {
+                    break;
+                }
+#endif
                 PADControlMotor(i, 1);
                 break;
             }

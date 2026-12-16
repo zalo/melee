@@ -4,6 +4,8 @@
 /// screen definition and a new option is one more entry.
 #include "mnportsettings.h"
 
+#include "mnonline.h"
+
 #ifdef MELEE_NATIVE
 
 #include "inlines.h"
@@ -167,6 +169,7 @@ static struct PortRow online_rows[MAX_ROWS];
 static int online_row_count;
 
 int MeleeNativeNetplayHosting(void);
+int MeleeNativeNetplayJoinedCount(void);
 int MeleeNativeNetplayHostCount(void);
 const char* MeleeNativeNetplayHostLabel(int index);
 const char* MeleeNativeNetplayMenuStatus(void);
@@ -184,7 +187,12 @@ static void build_online_rows(void)
     if (hosts > 2) {
         hosts = 2;
     }
-    if (MeleeNativeNetplayHosting()) {
+    if (MeleeNativeNetplayHosting() && MeleeNativeNetplayJoinedCount() > 0) {
+        /* 3-4 players: the host starts with however many joined (A on this row
+         * again). */
+        snprintf(online_host_value, sizeof(online_host_value),
+                 "A: start %d players", MeleeNativeNetplayJoinedCount() + 1);
+    } else if (MeleeNativeNetplayHosting()) {
         strncpy(online_host_value, MeleeNativeNetplayLocalAddress(),
                 sizeof(online_host_value) - 1);
     } else {
@@ -530,6 +538,15 @@ static void think(HSD_GObj* gobj)
             rebuild(data);
             break;
         case PortRow_Action:
+            if ((events & (MenuInput_Confirm | MenuInput_AButton)) &&
+                row->action == Act_OpenOnline && mnOnline_Enabled())
+            {
+                // MELEE_LOBBY_STYLE=melee: the lobby as a real menu page
+                // (mnonline.c).
+                MeleeNativeSettingsSave();
+                mnOnline_Open(1);
+                return;
+            }
             if (events & (MenuInput_Confirm | MenuInput_AButton)) {
                 u8 page = data->page;
                 sfxForward();

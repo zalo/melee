@@ -3,6 +3,7 @@
 #include "stage_numeric_layouts.hpp"
 #include "gx_bridge.h"
 #include <algorithm>
+#include <deque>
 #include <map>
 #include "include/melee_archive.h"
 #include "include/melee_particle.h"
@@ -718,14 +719,37 @@ std::unordered_map<void*,std::shared_ptr<Archive>> archives;
 // belong to the source buffer and must survive rebinding that temporary key.
 std::unordered_map<const void*,std::shared_ptr<Archive>> archive_storage;
 std::recursive_mutex mutex;
+// Rollback: a snapshot restores MEM1, but converted archives live on the host heap, and the restored
+// game state still points into archives that later (now undone) frames replaced or released. Freeing them then
+// was a use-after-free (crash in the rollback sync test). While rollback is on, every change to the
+// two maps is journaled with the value it replaced; restoring a snapshot undoes the journal back to the
+// snapshot's mark, and old archives stay alive until no snapshot can go back before them (trim).
+struct JournalEntry { bool storage; const void* key; std::shared_ptr<Archive> old; bool had; };
+std::deque<JournalEntry> journal;
+size_t journal_base=0;
+bool journaling=false;
+void note(bool storage,const void* key) {
+    if(!journaling) return;
+    JournalEntry e{storage,key,nullptr,false};
+    if(storage) { auto it=archive_storage.find(key); if(it!=archive_storage.end()) {e.old=it->second;e.had=true;} }
+    else { auto it=archives.find(const_cast<void*>(key)); if(it!=archives.end()) {e.old=it->second;e.had=true;} }
+    journal.push_back(std::move(e));
+}
+template<class Map,class Pred> void erase_noted(Map& map,bool storage,Pred pred) {
+    for(auto it=map.begin();it!=map.end();) {
+        if(pred(*it)) { note(storage,it->first); it=map.erase(it); } else ++it;
+    }
+}
 [[noreturn]] void failure(const std::exception& error) { std::fprintf(stderr,"Native archive error: %s\n",error.what()); std::abort(); }
 }
 extern "C" int MeleeNativeArchiveCreate(void* key,const void* data,size_t size) {
     std::lock_guard lock(mutex);
     try {
         auto next=std::make_shared<Archive>(data,size);
-        std::erase_if(archives,[&](const auto& item){return item.second->raw==data;});
+        erase_noted(archives,false,[&](const auto& item){return item.second->raw==data;});
+        note(true,data);
         archive_storage[data]=next;
+        note(false,key);
         archives[key]=std::move(next);
         return 0;
     }
@@ -780,14 +804,45 @@ extern "C" void MeleeNativeArchiveExtern(void* key,const char* name,void* pointe
 }
 extern "C" void MeleeNativeArchiveRelease(void* pointer) {
     std::lock_guard lock(mutex);
-    std::erase_if(archives,[&](const auto& item){return item.first==pointer || item.second->raw==pointer;});
-    archive_storage.erase(pointer);
+    erase_noted(archives,false,[&](const auto& item){return item.first==pointer || item.second->raw==pointer;});
+    erase_noted(archive_storage,true,[&](const auto& item){return item.first==pointer;});
 }
 extern "C" void MeleeNativeArchiveReleaseRange(void* pointer,size_t size) {
     std::lock_guard lock(mutex);
     auto contains=[&](const void* p){auto value=(uintptr_t)p,base=(uintptr_t)pointer;return value>=base&&value-base<size;};
-    std::erase_if(archives,[&](const auto& item){return contains(item.first)||contains(item.second->raw);});
-    std::erase_if(archive_storage,[&](const auto& item){return contains(item.first);});
+    erase_noted(archives,false,[&](const auto& item){return contains(item.first)||contains(item.second->raw);});
+    erase_noted(archive_storage,true,[&](const auto& item){return contains(item.first);});
+}
+// Rollback journal (rollback.cpp). Mark: turns journaling on and returns the position a snapshot keeps.
+extern "C" size_t MeleeNativeArchiveJournalMark(void) {
+    std::lock_guard lock(mutex);
+    journaling=true;
+    return journal_base+journal.size();
+}
+// Undo every map change after mark (newest first). Returns 0, or -1 when the mark was already trimmed.
+extern "C" int MeleeNativeArchiveJournalUndo(size_t mark) {
+    std::lock_guard lock(mutex);
+    int result=0;
+    if(mark<journal_base) { result=-1; mark=journal_base; }
+    while(journal_base+journal.size()>mark) {
+        JournalEntry e=std::move(journal.back());
+        journal.pop_back();
+        if(e.storage) { if(e.had) archive_storage[e.key]=std::move(e.old); else archive_storage.erase(e.key); }
+        else { void* k=const_cast<void*>(e.key); if(e.had) archives[k]=std::move(e.old); else archives.erase(k); }
+    }
+    return result;
+}
+// Forget changes before mark (no snapshot goes back that far): the archives they replaced may now be freed.
+// diagnostics: sizes of the host-side archive state (online memory growth hunt).
+extern "C" void MeleeNativeArchiveJournalStats(size_t* journal_entries,size_t* live_archives,size_t* storage) {
+    std::lock_guard lock(mutex);
+    *journal_entries=journal.size(); *live_archives=archives.size(); *storage=archive_storage.size();
+}
+// Off (no snapshots left, e.g. a new scene): trim everything and stop journaling.
+extern "C" void MeleeNativeArchiveJournalTrim(size_t mark,int keep_on) {
+    std::lock_guard lock(mutex);
+    while(!journal.empty()&&journal_base<mark) { journal.pop_front(); ++journal_base; }
+    if(!keep_on) { journal_base+=journal.size(); journal.clear(); journaling=false; }
 }
 // Live converted archives and the bytes they hold (source copy plus materialized objects), for leak checks.
 extern "C" void MeleeNativeArchiveStats(size_t* count,size_t* bytes) {

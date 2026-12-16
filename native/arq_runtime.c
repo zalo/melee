@@ -70,6 +70,16 @@ static void copy_now(Transfer* transfer) {
     else memcpy(memory, aram + offset, transfer->length);
 }
 int MeleeNativeArqDeferredPending(void) { return deferred_head != NULL; }
+/* Rollback: completions queued by frames a restore undid must not reach the restored state. */
+unsigned MeleeNativeArqDiscardDeferred(void) {
+    unsigned n = 0;
+    int enabled = OSDisableInterrupts();
+    Transfer* t = deferred_head;
+    deferred_head = deferred_tail = NULL;
+    OSRestoreInterrupts(enabled);
+    while (t) { Transfer* next = t->next; free(t); t = next; ++n; }
+    return n;
+}
 void MeleeNativePumpArq(void) {
     if (!deferred_head) return;
     int enabled = OSDisableInterrupts();

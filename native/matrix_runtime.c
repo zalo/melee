@@ -23,6 +23,23 @@ static int setting(const char* name, int maximum, int current)
 
 void MeleeNativeCheckBrinstarDamage(void);
 
+/* 3-4 players: MELEE_ONLINE_PLAYERS=3|4 with MELEE_ONLINE_ROLE seats ports 3-4 too
+ * (characters MELEE_TEST_P3 / MELEE_TEST_P4, default Falco / Marth); offline, MELEE_TEST_PLAYERS=3|4 seats
+ * them as level-9 CPUs (a one-device 4-fighter rollback sync test). Otherwise 2. */
+static int online_players(void)
+{
+    const char* v = getenv(getenv("MELEE_ONLINE_ROLE") ? "MELEE_ONLINE_PLAYERS" : "MELEE_TEST_PLAYERS");
+    int n = v ? atoi(v) : 2;
+    if (n < 2 || n > 4) n = 2;
+    return n;
+}
+
+static int extra_character(int slot)
+{
+    int ckind = slot == 2 ? setting("MELEE_TEST_P3", 32, CKind_Falco) : setting("MELEE_TEST_P4", 32, CKind_Mars);
+    return ckind == CKind_Seak ? CKind_Zelda : ckind;
+}
+
 void MeleeNativeTestConfigureVs(VsModeData* vs)
 {
     if (!getenv("MELEE_MATRIX_TEST")) return;
@@ -36,7 +53,20 @@ void MeleeNativeTestConfigureVs(VsModeData* vs)
     vs->start.players[1].ckind = setting("MELEE_TEST_OPPONENT", 32, CKind_Mario);
     for (unsigned i = 0; i < 2; ++i) {
         vs->start.players[i].color = 0;
-        vs->start.players[i].slot_type = Gm_PKind_Cpu;
+        /* Rollback test: online with MELEE_ONLINE_TEST_PLAY every player is a human whose pad plays
+         * itself (netplay.cpp), so real inputs cross the network. */
+        vs->start.players[i].slot_type =
+            (getenv("MELEE_ONLINE_ROLE") && getenv("MELEE_ONLINE_TEST_PLAY") &&
+             strcmp(getenv("MELEE_ONLINE_TEST_PLAY"), "0") != 0) ? Gm_PKind_Human : Gm_PKind_Cpu;
+        vs->start.players[i].cpu_level = 9;
+    }
+    /* 3-4 players: ports 3-4 are other devices' players too. */
+    for (int i = 2; i < online_players(); ++i) {
+        vs->start.players[i].ckind = extra_character(i);
+        vs->start.players[i].color = 0;
+        vs->start.players[i].slot_type =
+            (getenv("MELEE_ONLINE_ROLE") && getenv("MELEE_ONLINE_TEST_PLAY") &&
+             strcmp(getenv("MELEE_ONLINE_TEST_PLAY"), "0") != 0) ? Gm_PKind_Human : Gm_PKind_Cpu;
         vs->start.players[i].cpu_level = 9;
     }
     fprintf(stderr, "[matrix] stage=%u character=%d opponent=%d\n",
@@ -84,6 +114,11 @@ void MeleeNativeTestPrepareCss(CSSData* css)
     css->vs.start.players[1].color = 0;
     /* Online test runs: the second port is the other device's player, not a CPU. */
     css->vs.start.players[1].slot_type = getenv("MELEE_ONLINE_ROLE") ? Gm_PKind_Human : Gm_PKind_Cpu;
+    for (int i = 2; i < online_players(); ++i) {
+        css->vs.start.players[i].ckind = extra_character(i);
+        css->vs.start.players[i].color = 0;
+        css->vs.start.players[i].slot_type = getenv("MELEE_ONLINE_ROLE") ? Gm_PKind_Human : Gm_PKind_Cpu;
+    }
 }
 
 #include <melee/pl/player.h>
@@ -349,6 +384,21 @@ u32 MeleeNativeStateHash(void)
     return h;
 }
 
+/* Rollback diagnostic (MELEE_ROLLBACK_TRACE): which fighter field changed. out[0..7] = slot 0/1 x {pos, vel+facing, motion, percent}. */
+void MeleeNativeStateHashParts(u32* out)
+{
+    int slot;
+    for (slot = 0; slot < 2; slot++) {
+        Fighter* fp = live_fighter(slot);
+        u32* o = out + slot * 4;
+        if (fp == NULL) { o[0] = o[1] = o[2] = o[3] = 0; continue; }
+        o[0] = hash_f32(hash_f32(hash_f32(2166136261u, fp->cur_pos.x), fp->cur_pos.y), fp->cur_pos.z);
+        o[1] = hash_f32(hash_f32(hash_f32(2166136261u, fp->self_vel.x), fp->self_vel.y), fp->facing_dir);
+        o[2] = hash_mix(hash_mix(2166136261u, (u32) fp->kind), (u32) fp->motion_id);
+        o[3] = hash_f32(2166136261u, fp->dmg.x1830_percent);
+    }
+}
+
 /* Provided by netplay.cpp / audio_host.cpp in the game binary; tools that link this file alone leave
  * them null. */
 void MeleeNativeNetplayFrameHash(unsigned frame, u32 hash) __attribute__((weak));
@@ -358,6 +408,8 @@ void MeleeNativeRunPhaseRunning(void) __attribute__((weak));
  * a pure function of the frames simulated rather than of how often the frame was drawn (psdisp.c). */
 void MeleeNativePsSortForUpdate(void) __attribute__((weak));
 
+extern int melee_native_resimulating __attribute__((weak));
+extern int melee_native_frame_unconfirmed __attribute__((weak));
 static void state_hash_tick(void)
 {
     static int log_every = -1;
@@ -368,8 +420,16 @@ static void state_hash_tick(void)
         if (log_every < 0) log_every = 0;
     }
     if (!log_every && !MeleeNativeNetplayFrameHash) return;
+    /* Rollback: re-simulated frames report their digests through rollback.cpp instead. */
+    if (&melee_native_resimulating && melee_native_resimulating) return;
+    /* Rollback: a frame that ran on a guessed remote input may still be rolled back;
+     * its digest is sent once the inputs are confirmed (rollback.cpp). */
+    if (&melee_native_frame_unconfirmed && melee_native_frame_unconfirmed && MeleeNativeNetplayFrameHash) {
+        if (!log_every) return;
+    }
     h = MeleeNativeStateHash();
-    if (MeleeNativeNetplayFrameHash) MeleeNativeNetplayFrameHash(melee_native_logic_frames, h);
+    if (MeleeNativeNetplayFrameHash && !(&melee_native_frame_unconfirmed && melee_native_frame_unconfirmed))
+        MeleeNativeNetplayFrameHash(melee_native_logic_frames, h);
     if (log_every && melee_native_logic_frames % (unsigned) log_every == 0) {
         extern unsigned melee_native_game_rand_draws __attribute__((weak));
         fprintf(stderr, "[state-hash] frame=%u hash=%08x seed=%u draws=%u\n", melee_native_logic_frames, h,
@@ -377,6 +437,7 @@ static void state_hash_tick(void)
     }
 }
 
+void MeleeNativeProcTracePoint(const char* label);
 void MeleeNativeMatrixTick(void)
 {
     ++melee_native_logic_frames;
@@ -388,11 +449,15 @@ void MeleeNativeMatrixTick(void)
      * lets catch-up frame pacing run online - a device may draw fewer frames than it simulates and
      * still keep the same particle order, and the same RNG stream, as its peer. */
     if (MeleeNativeDeterministicIO() && MeleeNativePsSortForUpdate) MeleeNativePsSortForUpdate();
+    MeleeNativeProcTracePoint("mt-pssort");
     /* Deterministic mode: the audio engine advances here, a fixed number of AX frames per logic
      * frame, before the digest is taken. */
     if (MeleeNativeAudioTick) MeleeNativeAudioTick();
+    MeleeNativeProcTracePoint("mt-audio");
     state_hash_tick();
+    MeleeNativeProcTracePoint("mt-hash");
     MeleeNativePuppetTick();
+    MeleeNativeProcTracePoint("mt-puppet");
     if (!getenv("MELEE_MATRIX_TEST") || matrix_scene != 2 ||
         !getenv("MELEE_TEST_ITEM")) return;
     ++matrix_frames;

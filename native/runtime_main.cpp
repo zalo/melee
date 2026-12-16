@@ -44,7 +44,9 @@ static void reset_game(int type) {
 // is tested with. Tearing the renderer down first crashed on testers' handhelds (Knulli on the H700,
 // dArkOS on the RK3566): SDL_Quit takes the GL context and the driver away from under the present
 // worker, and soak tests that had only been stopped were filed as crashes.
+extern "C" void MeleeNativeNetplayByeOnExit(void);
 extern "C" void MeleeNativeQuit(void) {
+    MeleeNativeNetplayByeOnExit();
     std::fputs("[exit] quit requested\n", stderr);
 #ifdef __linux__
     clear_unclean_marker();
@@ -119,6 +121,7 @@ static void crash_handler(int signal, siginfo_t* info, void* context) {
 // marker goes away before the default action ends the process.
 static void clear_unclean_marker();
 static void terminate_handler(int signal) {
+    MeleeNativeNetplayByeOnExit();
     clear_unclean_marker();
     struct sigaction dfl{};
     dfl.sa_handler = SIG_DFL;

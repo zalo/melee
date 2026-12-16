@@ -2,6 +2,8 @@
 #include <dolphin/os.h>
 #include <array>
 
+extern "C" int MeleeNativeDeterministicIO(void);
+
 // Aurora performs card I/O synchronously. Deliver completions at a game polling
 // boundary so SDK callers can finish setting their pending state first.
 namespace {
@@ -19,7 +21,13 @@ template<class Operation> s32 submit(s32 channel, CARDCallback callback, Operati
 }
 }
 extern "C" {
-void MeleeNativePumpCards(void) {
+// In deterministic mode (online) the VI wait is not a logic-frame boundary: with
+// MELEE_CATCHUP_DET one wait can be followed by two logic frames, so the frame a completion landed on
+// differed between the two devices and the results-screen save desynced the next match (a trace
+// showed it at frame 8669). There, completions are delivered at the start of the next logic frame instead
+// (MeleeNativePumpCardsLogic, from rollback.cpp's pre-frame hook); the VI pump only delivers a
+// completion that waited 120 retraces with no logic frame (a caller outside the scene loop).
+static void deliver() {
     const int enabled = OSDisableInterrupts();
     // Snapshot first: a completion may submit the next operation on either slot.
     const auto ready = completions;
@@ -28,6 +36,21 @@ void MeleeNativePumpCards(void) {
         if (ready[channel].pending && ready[channel].callback)
             ready[channel].callback(channel, ready[channel].result);
     OSRestoreInterrupts(enabled);
+}
+static unsigned vi_waits_pending;
+void MeleeNativePumpCards(void) {
+    if (MeleeNativeDeterministicIO()) {
+        if (!completions[0].pending && !completions[1].pending) { vi_waits_pending = 0; return; }
+        if (++vi_waits_pending < 120) return;
+    }
+    vi_waits_pending = 0;
+    deliver();
+}
+void MeleeNativePumpCardsLogic(void) {
+    if (!MeleeNativeDeterministicIO()) return;
+    if (!completions[0].pending && !completions[1].pending) return;
+    vi_waits_pending = 0;
+    deliver();
 }
 s32 MeleeNativeCARDMountAsync(s32 channel, void* area, CARDCallback detach, CARDCallback attach) {
     return submit(channel, attach, [&] {

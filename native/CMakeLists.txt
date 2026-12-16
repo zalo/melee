@@ -73,10 +73,14 @@ foreach(source IN LISTS MELEE_SJIS_SOURCES)
   # The copy's quoted includes are found beside the original.
   set_source_files_properties("${converted}" PROPERTIES INCLUDE_DIRECTORIES "${source_directory}")
 endforeach()
+# Rollback: the VI/XFB module is display state that Aurora's GX thread updates as frames are drawn;
+# a rewind must never put it back (XFB status assertion / wait for a free XFB forever).
+set_source_files_properties("${MELEE_ROOT}/src/sysdolphin/baselib/video.c" PROPERTIES COMPILE_DEFINITIONS MELEE_ROLLBACK_NO_SECTIONS)
 add_library(melee_game OBJECT ${GAME_SOURCES})
 target_include_directories(melee_game PRIVATE include "${MELEE_ROOT}/src" "${MELEE_ROOT}/libs/doldecomp/include" "${CMAKE_CURRENT_BINARY_DIR}/sdk")
 target_compile_definitions(melee_game PRIVATE TARGET_PC MELEE_NATIVE BUILD_VERSION=0 VERSION_GALE01)
 target_compile_options(melee_game PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/include/compat.h"
+  "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/rollback_sections.h"
   -g
   -fno-strict-aliasing -fgnu89-inline -ffp-contract=off -Wno-incompatible-pointer-types -Wno-int-conversion
   -Wno-deprecated-non-prototype -Wno-macro-redefined -Wno-pointer-sign
@@ -130,6 +134,8 @@ add_library(melee_os_runtime OBJECT os_runtime.c)
 target_include_directories(melee_os_runtime PRIVATE $<TARGET_PROPERTY:melee_game,INCLUDE_DIRECTORIES>)
 target_compile_definitions(melee_os_runtime PRIVATE $<TARGET_PROPERTY:melee_game,COMPILE_DEFINITIONS>)
 target_compile_options(melee_os_runtime PRIVATE $<TARGET_PROPERTY:melee_game,COMPILE_OPTIONS>)
+# Rollback: OS emulation state is host state, never rolled back.
+target_compile_definitions(melee_os_runtime PRIVATE MELEE_ROLLBACK_NO_SECTIONS)
 add_executable(melee_native EXCLUDE_FROM_ALL runtime_main.cpp disc_fonts.cpp gx_bridge.cpp vi_runtime.cpp pad_bridge.cpp settings.c "${MELEE_ROOT}/src/MSL/float.c" $<TARGET_OBJECTS:melee_game> $<TARGET_OBJECTS:melee_os_runtime>)
 target_link_libraries(melee_native PRIVATE aurora::core aurora::gx aurora::os aurora::dvd
   aurora::card aurora::mtx aurora::pad aurora::vi aurora::thp)
@@ -279,6 +285,11 @@ add_library(melee_audio_runtime OBJECT audio_runtime.c audio_decode.c arq_runtim
 target_include_directories(melee_audio_runtime PRIVATE $<TARGET_PROPERTY:melee_game,INCLUDE_DIRECTORIES>)
 target_compile_definitions(melee_audio_runtime PRIVATE $<TARGET_PROPERTY:melee_game,COMPILE_DEFINITIONS>)
 target_compile_options(melee_audio_runtime PRIVATE $<TARGET_PROPERTY:melee_game,COMPILE_OPTIONS>)
+# Rollback: of this library only the audio engine, effects, matrix hooks and UCF are
+# simulation state; scripted input, decoders, archives and the ARAM queue stay with the host.
+set_source_files_properties(puppet_runtime.c dev_hardware.c archive_bridge.c asset_schema.c movie_runtime.c
+  audio_decode.c arq_runtime.c sfx_bank.c
+  PROPERTIES COMPILE_DEFINITIONS MELEE_ROLLBACK_NO_SECTIONS)
 if(MELEE_MIYOO_FLIP)
   find_path(MELEE_DRM_INCLUDE_DIR drm.h PATH_SUFFIXES libdrm REQUIRED)
   add_executable(melee_flip_scanout tools/flip_scanout.c)
@@ -377,7 +388,7 @@ foreach(target melee_native melee_boot_probe)
   endif()
   target_sources(${target} PRIVATE render_check.cpp)
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${MELEE_AURORA_DIR}/lib")
-  target_sources(${target} PRIVATE audio_host.cpp movie_host.cpp dvd_bridge.cpp card_bridge.cpp keyboard_input.cpp archive_runtime.cpp asset_archive.cpp $<TARGET_OBJECTS:melee_audio_runtime>)
+  target_sources(${target} PRIVATE audio_host.cpp movie_host.cpp dvd_bridge.cpp card_bridge.cpp keyboard_input.cpp controls_profile.cpp rollback.cpp archive_runtime.cpp asset_archive.cpp $<TARGET_OBJECTS:melee_audio_runtime>)
   # Native-to-native online play (lockstep session, LAN discovery, handshake).
   target_sources(${target} PRIVATE netplay.cpp netplay_session.cpp)
   target_link_libraries(${target} PRIVATE SDL3::SDL3)
